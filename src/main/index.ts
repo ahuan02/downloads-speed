@@ -9,6 +9,7 @@ function createWindow(): void {
     width: 900,
     height: 670,
     show: false,
+    frame: false, // 去除默认标题栏
     autoHideMenuBar: true,
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
@@ -24,6 +25,35 @@ function createWindow(): void {
   mainWindow.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
     return { action: 'deny' }
+  })
+
+  // 窗口控制 IPC
+  ipcMain.handle('window:minimize', () => {
+    mainWindow.minimize()
+  })
+
+  ipcMain.handle('window:maximize', () => {
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize()
+    } else {
+      mainWindow.maximize()
+    }
+  })
+
+  ipcMain.handle('window:close', () => {
+    mainWindow.close()
+  })
+
+  ipcMain.handle('window:isMaximized', () => {
+    return mainWindow.isMaximized()
+  })
+
+  // 监听窗口最大化/还原事件，通知渲染进程
+  mainWindow.on('maximize', () => {
+    mainWindow.webContents.send('window:maximizeChange', true)
+  })
+  mainWindow.on('unmaximize', () => {
+    mainWindow.webContents.send('window:maximizeChange', false)
   })
 
   // HMR for renderer base on electron-vite cli.
