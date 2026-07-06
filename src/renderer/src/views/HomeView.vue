@@ -221,8 +221,12 @@ function handleDelete(item: DownloadItem): void {
   window.downloadApi.deleteFile(item.id)
 }
 
-function handleOpenFolder(item: DownloadItem): void {
-  window.downloadApi.openFolder(item.id)
+async function handleOpenFolder(item: DownloadItem): Promise<void> {
+  const result = await window.downloadApi.openFolder(item.id)
+  if (!result.exists) {
+    message.warning(result.message || t('home.fileNotFound'))
+    // 任务已在主进程自动移除，onTaskRemoved 事件会同步清理渲染端列表
+  }
 }
 
 // ==================== 下载目录 ====================

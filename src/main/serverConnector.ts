@@ -22,6 +22,9 @@ class ServerConnector extends EventEmitter {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectDelay = 1000
   private intentionallyStopped = false
+  // 缓存连接成功后到首个 message 监听器注册前到达的消息，避免丢消息
+  private messageBuffer: Record<string, unknown>[] = []
+  private hasMessageListener = false
 
   get status(): ServerStatus {
     return this._status
@@ -31,9 +34,21 @@ class ServerConnector extends EventEmitter {
     return { status: this._status, host: this._host, port: this._port }
   }
 
+  /** 标记 renderer 已准备好接收消息，flush 缓冲 */
+  markMessageListenerReady(): void {
+    this.hasMessageListener = true
+    const buffered = this.messageBuffer
+    this.messageBuffer = []
+    for (const msg of buffered) {
+      this.emit('message', msg)
+    }
+  }
+
   /** 连接聊天服务端 */
   connect(url: string): void {
     this.intentionallyStopped = false
+    this.hasMessageListener = false
+    this.messageBuffer = []
     try {
       const u = new URL(url)
       this._host = u.hostname || 'localhost'
@@ -114,7 +129,16 @@ class ServerConnector extends EventEmitter {
     this.ws.on('message', (data) => {
       try {
         const parsed = JSON.parse(data.toString())
-        this.emit('message', parsed)
+        if (this.hasMessageListener) {
+          this.emit('message', parsed)
+        } else {
+          // renderer 还没注册监听器，缓存一下
+          this.messageBuffer.push(parsed)
+          if (this.messageBuffer.length > 100) {
+            // 防止无限增长
+            this.messageBuffer.shift()
+          }
+        }
       } catch {
         // 非 JSON 消息，忽略
       }

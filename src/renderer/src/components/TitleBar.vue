@@ -71,8 +71,42 @@ onMounted(async () => {
     serverStatus.value = info.status as ServerStatus
     if (info.host) serverHost.value = info.host
     if (info.port) serverPort.value = info.port
+    // 连接成功后自动发送 auth 认证
+    if (info.status === 'connected') {
+      sendAuth()
+    }
   })
+
+  // 告诉 main 进程：renderer 已就绪，可以 flush 缓存
+  window.serverApi.ready()
+
+  // 如果已经连接了，直接发 auth
+  if (serverStatus.value === 'connected') {
+    sendAuth()
+  }
 })
+
+function sendAuth(): void {
+  if (!window.serverApi) return
+  const stored = localStorage.getItem('chat_user_profile')
+  let userName = 'Anonymous'
+  let userId: string | undefined
+  let avatar = ''
+  let signature = ''
+  if (stored) {
+    try {
+      const profile = JSON.parse(stored)
+      userName = profile.nickname || profile.userId?.slice(0, 8) || 'Anonymous'
+      userId = profile.userId
+      avatar = profile.avatar || ''
+      signature = profile.signature || ''
+    } catch { /* ignore */ }
+  }
+  window.serverApi.sendMessage({
+    type: 'auth',
+    payload: { userId, userName, avatar, signature }
+  })
+}
 
 onUnmounted(() => {
   unsubServerStatus?.()
@@ -134,12 +168,16 @@ async function toggleAlwaysOnTop(): Promise<void> {
     <NTooltip trigger="hover">
       <template #trigger>
         <button class="theme-btn" @click="toggleTheme">
-      <svg v-if="isDark" class="theme-icon moon" width="14" height="14" viewBox="0 0 24 24">
-        <path fill="currentColor" d="M12 21q-3.75 0-6.375-2.625T3 12t2.625-6.375T12 3q.35 0 .688.025t.662.075q-1.025.725-1.637 1.888T11.1 7.5q0 2.25 1.575 3.825T16.5 12.9q1.375 0 2.525-.613T20.9 10.65q.05.325.075.663T21 12q0 3.75-2.625 6.375T12 21"/>
-      </svg>
-      <svg v-else class="theme-icon sun" width="14" height="14" viewBox="0 0 24 24">
-        <path fill="currentColor" d="M12 7q2.075 0 3.538 1.463T17 12t-1.463 3.538T12 17t-3.538-1.463T7 12t1.463-3.538T12 7M2 13q-.425 0-.712-.288T1 12t.288-.712T2 11h2q.425 0 .713.288T5 12t-.288.713T4 13zm18 0q-.425 0-.712-.288T19 12t.288-.712T20 11h2q.425 0 .713.288T23 12t-.288.713T22 13zM12 19q-.425 0-.712-.288T11 18v-2q0-.425.288-.712T12 15t.713.288T13 16v2q0 .425-.288.713T12 19m0-10q-.425 0-.712-.288T11 8V6q0-.425.288-.712T12 5t.713.288T13 6v2q0 .425-.288.713T12 9M5.65 7.05l-.7-.7q-.3-.3-.288-.7t.313-.7t.713-.312t.712.287l.7.7q.3.3.3.713t-.3.712t-.712.3t-.738-.3m12.7 12.7l-.7-.7q-.275-.275-.275-.712t.275-.713t.713-.312t.712.287l.7.7q.3.3.288.7t-.313.7t-.712.313t-.688-.263m-12.7 0q-.3.3-.7.288t-.7-.313Q4 19.425 4 19t.3-.7l.7-.7q.3-.275.713-.263t.712.288t.288.712t-.288.738zm12.7-12.7q-.275-.275-.275-.713t.275-.712l.7-.7q.3-.3.7-.288t.7.313t.288.7t-.288.7l-.7.7q-.3.275-.713.262t-.687-.262"/>
-      </svg>
+      <span class="theme-icon-wrap">
+        <Transition name="icon-swap" mode="out-in">
+          <svg v-if="isDark" key="moon" class="theme-icon" width="14" height="14" viewBox="0 0 24 24">
+            <path fill="currentColor" d="M12 21q-3.75 0-6.375-2.625T3 12t2.625-6.375T12 3q.35 0 .688.025t.662.075q-1.025.725-1.637 1.888T11.1 7.5q0 2.25 1.575 3.825T16.5 12.9q1.375 0 2.525-.613T20.9 10.65q.05.325.075.663T21 12q0 3.75-2.625 6.375T12 21"/>
+          </svg>
+          <svg v-else key="sun" class="theme-icon" width="14" height="14" viewBox="0 0 24 24">
+            <path fill="currentColor" d="M12 7q2.075 0 3.538 1.463T17 12t-1.463 3.538T12 17t-3.538-1.463T7 12t1.463-3.538T12 7M2 13q-.425 0-.712-.288T1 12t.288-.712T2 11h2q.425 0 .713.288T5 12t-.288.713T4 13zm18 0q-.425 0-.712-.288T19 12t.288-.712T20 11h2q.425 0 .713.288T23 12t-.288.713T22 13zM12 19q-.425 0-.712-.288T11 18v-2q0-.425.288-.712T12 15t.713.288T13 16v2q0 .425-.288.713T12 19m0-10q-.425 0-.712-.288T11 8V6q0-.425.288-.712T12 5t.713.288T13 6v2q0 .425-.288.713T12 9M5.65 7.05l-.7-.7q-.3-.3-.288-.7t.313-.7t.713-.312t.712.287l.7.7q.3.3.3.713t-.3.712t-.712.3t-.738-.3m12.7 12.7l-.7-.7q-.275-.275-.275-.712t.275-.713t.713-.312t.712.287l.7.7q.3.3.288.7t-.313.7t-.712.313t-.688-.263m-12.7 0q-.3.3-.7.288t-.7-.313Q4 19.425 4 19t.3-.7l.7-.7q.3-.275.713-.263t.712.288t.288.712t-.288.738zm12.7-12.7q-.275-.275-.275-.713t.275-.712l.7-.7q.3-.3.7-.288t.7.313t.288.7t-.288.7l-.7.7q-.3.275-.713.262t-.687-.262"/>
+          </svg>
+        </Transition>
+      </span>
     </button>
       </template>
       {{ isDark ? t('titlebar.themeLight') : t('titlebar.themeDark') }}
@@ -304,8 +342,8 @@ async function toggleAlwaysOnTop(): Promise<void> {
   margin-right: 2px;
   -webkit-app-region: no-drag;
   transition:
-    background 0.2s,
-    color 0.4s;
+    background 0.15s ease,
+    color 0.2s ease;
 }
 
 .theme-btn:hover {
@@ -313,12 +351,35 @@ async function toggleAlwaysOnTop(): Promise<void> {
   color: var(--accent);
 }
 
-.theme-icon {
-  transition: transform 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+.theme-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
 }
 
-.theme-btn:hover .theme-icon {
-  transform: rotate(30deg);
+.theme-icon {
+  display: block;
+}
+
+/* Vue <Transition name="icon-swap"> 切换动画 */
+.icon-swap-enter-active {
+  transition: all 0.25s cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+.icon-swap-leave-active {
+  transition: all 0.15s ease-in;
+}
+
+.icon-swap-enter-from {
+  opacity: 0;
+  transform: scale(0.3);
+}
+
+.icon-swap-leave-to {
+  opacity: 0;
+  transform: scale(0.6);
 }
 
 .titlebar-controls {
@@ -343,19 +404,24 @@ async function toggleAlwaysOnTop(): Promise<void> {
   margin-right: 2px;
   -webkit-app-region: no-drag;
   transition:
-    background 0.2s,
-    color 0.4s;
+    background 0.15s ease,
+    color 0.2s ease;
 }
 
 .lang-text {
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.5px;
+  transition: transform 0.2s ease;
 }
 
 .lang-btn:hover {
   background: var(--titlebar-hover);
   color: var(--accent);
+}
+
+.lang-btn:hover .lang-text {
+  transform: scale(1.08);
 }
 
 .control-btn {
@@ -369,8 +435,8 @@ async function toggleAlwaysOnTop(): Promise<void> {
   align-items: center;
   justify-content: center;
   transition:
-    background 0.15s,
-    color 0.4s;
+    background 0.15s ease,
+    color 0.2s ease;
 }
 
 .control-btn:hover {

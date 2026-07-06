@@ -67,7 +67,8 @@ export const messages: Record<Locale, Record<string, any>> = {
       apiNotReady: '下载 API 未就绪，请重启应用',
       dirChanged: '下载目录已切换为：{dir}',
       dirChangeFailed: '选择目录失败: {msg}',
-      unknownError: '未知错误'
+      unknownError: '未知错误',
+      fileNotFound: '文件不存在，可能已被手动删除'
     },
     status: {
       downloading: '下载中',
@@ -141,7 +142,8 @@ export const messages: Record<Locale, Record<string, any>> = {
       apiNotReady: 'Download API is not ready, please restart the app',
       dirChanged: 'Download directory changed to: {dir}',
       dirChangeFailed: 'Failed to select directory: {msg}',
-      unknownError: 'Unknown error'
+      unknownError: 'Unknown error',
+      fileNotFound: 'File not found, may have been manually deleted'
     },
     status: {
       downloading: 'Downloading',

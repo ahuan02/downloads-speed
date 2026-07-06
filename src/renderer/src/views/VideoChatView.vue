@@ -5,7 +5,7 @@ import { NTooltip } from 'naive-ui'
 // ==================== 用户资料 ====================
 interface UserProfile {
   userId: string
-  avatar: string          // base64 data URL 或空
+  avatar: string          // 头像路径：base64 data URL（本地临时）或 /uploads/avatars/xxx.png（服务端路径）
   nickname: string
   signature: string
 }
@@ -74,7 +74,17 @@ async function pickAvatar(): Promise<void> {
   }
   const dataUrl = await window.dialogApi.openImage()
   if (dataUrl) {
+    // 先本地预览 base64
     editAvatar.value = dataUrl
+    // 上传到服务端获取持久化 URL
+    if (serverConnected.value) {
+      const url = await uploadAvatarToServer(dataUrl)
+      if (url) {
+        editAvatar.value = url
+      }
+    }
+    // 立即保存到 profile 并通知服务端（不等点"完成"）
+    onProfileFieldChange()
   }
 }
 
@@ -91,15 +101,27 @@ function onProfileFieldChange(): void {
   profileSaveTimer = setTimeout(() => {
     window.serverApi?.sendMessage({
       type: 'profile_update',
-      userId: profile.userId,
-      nickname: profile.nickname,
-      signature: profile.signature
+      payload: {
+        userId: profile.userId,
+        nickname: profile.nickname,
+        signature: profile.signature,
+        avatar: profile.avatar
+      }
     })
   }, 500)
 }
 
 function closeAndSave(): void {
-  onProfileFieldChange()
+  // 关闭时立即同步一次（即使没在防抖窗口内也保证保存）
+  if (profileSaveTimer) {
+    clearTimeout(profileSaveTimer)
+    profileSaveTimer = null
+  }
+  profile.avatar = editAvatar.value
+  profile.nickname = editNickname.value
+  profile.signature = editSignature.value
+  saveProfile(profile)
+  sendProfileUpdate()
   closeProfileModal()
 }
 
@@ -116,6 +138,23 @@ interface Message {
   content: string
   time: string
   image?: string          // 图片消息的 base64
+}
+
+interface OnlineUser {
+  userId: string
+  userName: string
+  avatar: string
+  signature: string
+  entering?: boolean       // 入场动画状态
+  leaving?: boolean        // 离场动画状态
+}
+
+const onlineUsers = ref<OnlineUser[]>([])
+const showClientList = ref(true) // 默认展开
+const clientCount = computed(() => onlineUsers.value.length)
+
+function toggleClientList(): void {
+  showClientList.value = !showClientList.value
 }
 
 const welcomeName = computed(() => profile.nickname || profile.userId.slice(0, 8) || '新朋友')
@@ -226,6 +265,12 @@ async function pickChatImage(): Promise<void> {
     image: dataUrl
   })
 
+  // 通知服务端发送了图片
+  window.serverApi?.sendMessage({
+    type: 'file',
+    payload: { fileName: '📷 图片', fileSize: dataUrl.length, fileType: 'image' }
+  })
+
   scrollToBottom()
 }
 
@@ -249,6 +294,7 @@ function sendMessage(): void {
   const now = new Date()
   const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 
+  // 先本地显示（乐观更新）
   messages.value.push({
     id: `msg_${Date.now()}`,
     senderId: profile.userId,
@@ -257,6 +303,18 @@ function sendMessage(): void {
     isMe: true,
     content: text,
     time
+  })
+
+  // 通过 WebSocket 发送到服务端
+  // 捎带最新资料，避免服务端还在用旧资料
+  window.serverApi?.sendMessage({
+    type: 'text',
+    payload: {
+      content: text,
+      nickname: profile.nickname,
+      avatar: profile.avatar,
+      signature: profile.signature
+    }
   })
 
   inputText.value = ''
@@ -328,6 +386,242 @@ function senderLetter(name: string): string {
 // ==================== 服务端连接状态 ====================
 const serverConnected = ref(false)
 let unsubServerStatus: (() => void) | null = null
+let unsubServerMessage: (() => void) | null = null
+
+// 服务端地址，用于拼接头像 URL
+const serverHost = ref('localhost')
+const serverPort = ref(9527)
+const serverBaseUrl = computed(() => `http://${serverHost.value}:${serverPort.value}`)
+
+/** 解析头像 URL：如果是服务端相对路径则补全前缀，否则原样返回 */
+function resolveAvatarUrl(avatar: string): string {
+  if (!avatar) return ''
+  // base64 data URL 直接返回
+  if (avatar.startsWith('data:')) return avatar
+  // 已经是完整 HTTP URL 直接返回
+  if (avatar.startsWith('http://') || avatar.startsWith('https://')) return avatar
+  // 服务端相对路径，补全
+  if (avatar.startsWith('/uploads/')) return serverBaseUrl.value + avatar
+  return avatar
+}
+
+/** 上传头像到服务端，返回 URL 路径 */
+async function uploadAvatarToServer(dataUrl: string): Promise<string | null> {
+  try {
+    const resp = await fetch(`${serverBaseUrl.value}/api/upload-avatar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: profile.userId, dataUrl })
+    })
+    if (!resp.ok) {
+      console.warn('[Chat] 头像上传失败:', resp.status)
+      return null
+    }
+    const result = await resp.json()
+    return result.url as string
+  } catch (err) {
+    console.warn('[Chat] 头像上传异常:', err)
+    return null
+  }
+}
+
+// 从在线列表查找用户资料
+function findUser(userId: string): OnlineUser | undefined {
+  return onlineUsers.value.find((u) => u.userId === userId)
+}
+
+function getUserName(userId: string, fallback: string): string {
+  return findUser(userId)?.userName || fallback
+}
+
+function getUserAvatar(userId: string): string {
+  return findUser(userId)?.avatar || ''
+}
+
+// ==================== 接收服务端消息 ====================
+function handleServerMessage(msg: Record<string, unknown>): void {
+  const type = msg.type as string
+  const payload = msg.payload as Record<string, unknown>
+
+  switch (type) {
+    case 'system': {
+      const action = payload.action as string
+      if (action === 'welcome') {
+        // 初始化在线用户列表
+        const users = (payload.roomUsers as OnlineUser[]) || []
+        // 移除自己
+        const newList = users
+          .filter((u) => u.userId !== profile.userId)
+          .map((u) => ({ ...u, entering: false, leaving: false }))
+        onlineUsers.value = newList
+        // 对每个用户做进场动画
+        onlineUsers.value.forEach((u, i) => {
+          setTimeout(() => { u.entering = true }, i * 80)
+        })
+      } else if (action === 'user-joined') {
+        const newUser = payload.user as OnlineUser
+        if (!newUser || !newUser.userId) return
+        if (newUser.userId === profile.userId) return
+        // 检查是否已存在
+        const existIdx = onlineUsers.value.findIndex((u) => u.userId === newUser.userId)
+        if (existIdx !== -1) {
+          onlineUsers.value[existIdx].userName = newUser.userName
+          onlineUsers.value[existIdx].avatar = newUser.avatar
+          onlineUsers.value[existIdx].signature = newUser.signature
+          onlineUsers.value[existIdx].leaving = false
+          return
+        }
+        const entry: OnlineUser = { ...newUser, entering: false, leaving: false }
+        onlineUsers.value.push(entry)
+        nextTick(() => {
+          entry.entering = true
+        })
+        // 系统消息提示
+        messages.value.push({
+          id: `sys_${Date.now()}`,
+          senderId: 'server',
+          senderName: '系统',
+          senderAvatar: '',
+          isMe: false,
+          content: `${newUser.userName || newUser.userId.slice(0, 8)} 加入了群聊`,
+          time: formatTime()
+        })
+        scrollToBottom()
+      } else if (action === 'user-left') {
+        const leftId = payload.userId as string
+        const leftName = (payload.userName as string) || leftId.slice(0, 8)
+        const idx = onlineUsers.value.findIndex((u) => u.userId === leftId)
+        if (idx !== -1) {
+          // 先触发离场动画
+          onlineUsers.value[idx].leaving = true
+          setTimeout(() => {
+            const cur = onlineUsers.value.findIndex((u) => u.userId === leftId)
+            if (cur !== -1) onlineUsers.value.splice(cur, 1)
+          }, 400) // 等动画播完再移除
+        }
+        messages.value.push({
+          id: `sys_${Date.now()}`,
+          senderId: 'server',
+          senderName: '系统',
+          senderAvatar: '',
+          isMe: false,
+          content: `${leftName} 离开了群聊`,
+          time: formatTime()
+        })
+        scrollToBottom()
+      } else if (action === 'room-users') {
+        // 全量更新在线列表
+        const users = (payload.roomUsers as OnlineUser[]) || []
+        const incoming = users.filter((u) => u.userId !== profile.userId)
+        // 合并：保留已有用户的 entering/leaving 状态，更新资料
+        const next: OnlineUser[] = []
+        for (const u of incoming) {
+          const exist = onlineUsers.value.find((o) => o.userId === u.userId)
+          if (exist) {
+            exist.userName = u.userName
+            exist.avatar = u.avatar
+            exist.signature = u.signature
+            // 取消离场动画
+            exist.leaving = false
+            next.push(exist)
+          } else {
+            next.push({ ...u, entering: true, leaving: false })
+          }
+        }
+        onlineUsers.value = next
+      }
+      break
+    }
+
+    case 'text': {
+      const fromId = payload.fromId as string
+      const fromName = (payload.fromName as string) || fromId.slice(0, 8)
+      // 优先用消息捎带的 fromAvatar，没收到就回退到 onlineUsers 缓存
+      const fromAvatar = (payload.fromAvatar as string) || getUserAvatar(fromId)
+      // 同步更新 onlineUsers 缓存
+      const u = findUser(fromId)
+      if (u) {
+        u.userName = fromName
+        if (fromAvatar) u.avatar = fromAvatar
+      }
+      const content = payload.content as string
+
+      // 跳过自己发的（已经在本地添加了）
+      if (fromId === profile.userId) return
+
+      if (!welcomeInserted.value) {
+        ensureWelcome()
+        welcomeInserted.value = true
+      }
+
+      messages.value.push({
+        id: `msg_${payload.timestamp || Date.now()}`,
+        senderId: fromId,
+        senderName: fromName,
+        senderAvatar: fromAvatar,
+        isMe: false,
+        content: content,
+        time: formatTime()
+      })
+      scrollToBottom()
+      break
+    }
+
+    case 'file': {
+      const fromId = payload.fromId as string
+      const fromName = (payload.fromName as string) || fromId.slice(0, 8)
+      const fromAvatar = (payload.fromAvatar as string) || getUserAvatar(fromId)
+      const u = findUser(fromId)
+      if (u) {
+        u.userName = fromName
+        if (fromAvatar) u.avatar = fromAvatar
+      }
+      const fileName = payload.fileName as string
+
+      if (fromId === profile.userId) return
+
+      if (!welcomeInserted.value) {
+        ensureWelcome()
+        welcomeInserted.value = true
+      }
+
+      messages.value.push({
+        id: `msg_${payload.timestamp || Date.now()}`,
+        senderId: fromId,
+        senderName: fromName,
+        senderAvatar: fromAvatar,
+        isMe: false,
+        content: `📎 发送了文件: ${fileName}`,
+        time: formatTime()
+      })
+      scrollToBottom()
+      break
+    }
+
+    case 'error':
+      console.warn('[Chat] 服务端错误:', payload.message)
+      break
+  }
+}
+
+function formatTime(): string {
+  const now = new Date()
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+}
+
+/** 立即发送 profile_update 到服务端，同步完整资料 */
+function sendProfileUpdate(): void {
+  if (!window.serverApi || !serverConnected.value) return
+  window.serverApi.sendMessage({
+    type: 'profile_update',
+    payload: {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      signature: profile.signature,
+      avatar: profile.avatar
+    }
+  })
+}
 
 onMounted(async () => {
   document.addEventListener('click', onDocumentClick)
@@ -337,11 +631,36 @@ onMounted(async () => {
     try {
       const info = await window.serverApi.getStatus()
       serverConnected.value = info.status === 'connected'
+      if (info.host) serverHost.value = info.host
+      if (info.port) serverPort.value = info.port
     } catch { /* ignore */ }
 
     unsubServerStatus = window.serverApi.onStatusChange((info) => {
+      const wasConnected = serverConnected.value
       serverConnected.value = info.status === 'connected'
+      if (info.host) serverHost.value = info.host as string
+      if (info.port) serverPort.value = info.port as number
+
+      // 连接成功后立即发送 profile_update 同步资料
+      if (!wasConnected && info.status === 'connected') {
+        sendProfileUpdate()
+      }
     })
+
+    // 监听服务端推送消息
+    unsubServerMessage = window.serverApi.onMessage((msg) => {
+      handleServerMessage(msg)
+    })
+
+    // 告诉 main 进程：renderer 已就绪，可以 flush 之前缓存的消息
+    // 这必须放在订阅 onMessage 之后立刻调用，否则 welcome/room-users 等
+    // 在订阅前到达的消息会被丢弃
+    window.serverApi.ready()
+
+    // 如果已经连接了，立即同步资料
+    if (serverConnected.value) {
+      sendProfileUpdate()
+    }
   }
 })
 
@@ -350,18 +669,67 @@ onUnmounted(() => {
   if (hideTimer) clearTimeout(hideTimer)
   if (profileSaveTimer) clearTimeout(profileSaveTimer)
   unsubServerStatus?.()
+  unsubServerMessage?.()
 })
 </script>
 
 <template>
   <div class="chat-container">
+    <!-- ==================== 在线客户端列表 ==================== -->
+    <aside class="client-sidebar" :class="{ collapsed: !showClientList }">
+      <div class="client-sidebar-header" @click="toggleClientList">
+        <div class="client-sidebar-title">
+          <span class="client-count-dot" :class="{ online: clientCount > 0 }"></span>
+          <span class="client-count-text">在线 <strong>{{ clientCount }}</strong></span>
+        </div>
+        <svg
+          class="client-toggle-arrow"
+          :class="{ expanded: showClientList }"
+          width="16" height="16" viewBox="0 0 24 24"
+        >
+          <path fill="currentColor" d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/>
+        </svg>
+      </div>
+
+      <Transition name="sidebar-slide">
+        <ul v-show="showClientList" class="client-list">
+          <TransitionGroup name="client-item">
+            <li
+              v-for="user in onlineUsers"
+              :key="user.userId"
+              class="client-row"
+              :class="{ entering: user.entering, leaving: user.leaving }"
+            >
+              <div class="client-avatar-wrap">
+                <div
+                  class="client-avatar"
+                  :style="user.avatar ? { backgroundImage: `url(${resolveAvatarUrl(user.avatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: hashColor(user.userId) }"
+                >
+                  <template v-if="!user.avatar">{{ (user.userName || user.userId)[0]?.toUpperCase() || '?' }}</template>
+                </div>
+                <span class="client-online-dot"></span>
+              </div>
+              <div class="client-info">
+                <span class="client-name">{{ user.userName || user.userId.slice(0, 8) }}</span>
+                <span v-if="user.signature" class="client-signature">{{ user.signature.slice(0, 16) }}{{ user.signature.length > 16 ? '...' : '' }}</span>
+                <span v-else class="client-signature muted">在线</span>
+              </div>
+            </li>
+          </TransitionGroup>
+          <li v-if="onlineUsers.length === 0" class="client-empty">
+            <span>暂无其他在线用户</span>
+          </li>
+        </ul>
+      </Transition>
+    </aside>
+
     <section class="chat-main">
       <header class="chat-header">
         <div class="chat-header-left">
           <div class="avatar group-avatar">群</div>
           <div class="chat-header-info">
             <span class="chat-title">欢乐群聊</span>
-            <span class="chat-subtitle">{{ displayNameShort || '加载中...' }}</span>
+            <span class="chat-subtitle">{{ serverConnected ? (clientCount > 0 ? `在线 ${clientCount} 人 · ${displayNameShort}` : displayNameShort) : '未连接' }}</span>
           </div>
         </div>
 
@@ -372,7 +740,7 @@ onUnmounted(() => {
               <div class="user-badge" @click="openProfileModal">
             <div
               class="avatar tiny user-avatar"
-              :style="userAvatar ? { backgroundImage: `url(${userAvatar})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
+              :style="userAvatar ? { backgroundImage: `url(${resolveAvatarUrl(userAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
             >
               <template v-if="!userAvatar">{{ avatarLetter }}</template>
             </div>
@@ -403,13 +771,13 @@ onUnmounted(() => {
             v-else
             class="message-row"
             :class="msg.isMe ? 'sent' : 'received'"
-            @mouseenter="showHoverCard($event, msg)"
-            @mouseleave="hideHoverCard"
           >
             <div
               v-if="!msg.isMe"
               class="avatar tiny msg-avatar"
-              :style="msg.senderAvatar ? { backgroundImage: `url(${msg.senderAvatar})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(msg.senderId) }"
+              :style="msg.senderAvatar ? { backgroundImage: `url(${resolveAvatarUrl(msg.senderAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(msg.senderId) }"
+              @mouseenter="showHoverCard($event, msg)"
+              @mouseleave="hideHoverCard"
             >
               <template v-if="!msg.senderAvatar">{{ senderLetter(msg.senderName) }}</template>
             </div>
@@ -421,7 +789,7 @@ onUnmounted(() => {
             <div
               v-if="msg.isMe"
               class="avatar tiny msg-avatar"
-              :style="userAvatar ? { backgroundImage: `url(${userAvatar})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
+              :style="userAvatar ? { backgroundImage: `url(${resolveAvatarUrl(userAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
             >
               <template v-if="!userAvatar">{{ avatarLetter }}</template>
             </div>
@@ -560,7 +928,7 @@ onUnmounted(() => {
             <div class="profile-avatar-wrapper" @click="pickAvatar">
               <div
                 class="profile-avatar"
-                :style="editAvatar ? { backgroundImage: `url(${editAvatar})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
+                :style="editAvatar ? { backgroundImage: `url(${resolveAvatarUrl(editAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
               >
                 <template v-if="!editAvatar">{{ avatarLetter }}</template>
               </div>
@@ -636,7 +1004,7 @@ onUnmounted(() => {
       >
         <div
           class="mini-avatar"
-          :style="hoverCard.senderAvatar ? { backgroundImage: `url(${hoverCard.senderAvatar})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(hoverCard.senderId) }"
+          :style="hoverCard.senderAvatar ? { backgroundImage: `url(${resolveAvatarUrl(hoverCard.senderAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(hoverCard.senderId) }"
         >
           <template v-if="!hoverCard.senderAvatar">{{ senderLetter(hoverCard.senderName) }}</template>
         </div>
@@ -663,6 +1031,267 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+/* ==================== 在线客户端列表侧栏 ==================== */
+.client-sidebar {
+  width: 200px;
+  min-width: 200px;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  overflow: hidden;
+}
+
+.client-sidebar.collapsed {
+  width: 40px;
+  min-width: 40px;
+}
+
+.client-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  transition: background 0.15s;
+}
+
+.client-sidebar-header:hover {
+  background: var(--bg-card);
+}
+
+.client-sidebar-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.client-sidebar.collapsed .client-sidebar-title {
+  opacity: 0;
+}
+
+.client-count-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6b7280;
+  flex-shrink: 0;
+  transition: background 0.3s, box-shadow 0.3s;
+}
+
+.client-count-dot.online {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.5);
+}
+
+.client-count-text strong {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.client-toggle-arrow {
+  color: var(--text-muted);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  flex-shrink: 0;
+}
+
+.client-toggle-arrow.expanded {
+  transform: rotate(180deg);
+}
+
+.client-sidebar.collapsed .client-toggle-arrow {
+  opacity: 0;
+}
+
+/* 侧栏展开/收起过渡 */
+.sidebar-slide-enter-active,
+.sidebar-slide-leave-active {
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  overflow: hidden;
+}
+
+.sidebar-slide-enter-from,
+.sidebar-slide-leave-to {
+  opacity: 0;
+  max-height: 0;
+}
+
+.sidebar-slide-enter-to,
+.sidebar-slide-leave-from {
+  opacity: 1;
+  max-height: 600px;
+}
+
+/* 用户列表 */
+.client-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.client-list::-webkit-scrollbar { width: 3px; }
+.client-list::-webkit-scrollbar-track { background: transparent; }
+.client-list::-webkit-scrollbar-thumb {
+  background: var(--border-card);
+  border-radius: 2px;
+}
+
+/* 单个用户条目 */
+.client-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: default;
+  transition: background 0.15s;
+}
+
+.client-row:hover {
+  background: var(--bg-card);
+}
+
+/* TransitionGroup 入场动画 */
+.client-item-enter-active {
+  transition: all 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.client-item-leave-active {
+  transition: all 0.35s cubic-bezier(0.4, 0, 0.6, 1);
+  position: absolute;
+}
+
+.client-item-enter-from {
+  opacity: 0;
+  transform: translateX(-30px) scale(0.9);
+}
+
+.client-item-leave-to {
+  opacity: 0;
+  transform: translateX(-30px) scale(0.85);
+}
+
+.client-item-move {
+  transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* 用户入场完成态 */
+.client-row.entering {
+  animation: clientPopIn 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+@keyframes clientPopIn {
+  0% { opacity: 0; transform: translateX(-20px) scale(0.85); }
+  60% { transform: translateX(3px) scale(1.03); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+/* 用户离场 */
+.client-row.leaving {
+  animation: clientFadeOut 0.35s cubic-bezier(0.4, 0, 0.6, 1) forwards;
+  pointer-events: none;
+}
+
+@keyframes clientFadeOut {
+  0% { opacity: 1; transform: translateX(0) scale(1); }
+  100% { opacity: 0; transform: translateX(20px) scale(0.8); }
+}
+
+/* 头像 */
+.client-avatar-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.client-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.client-row:hover .client-avatar {
+  transform: scale(1.1);
+}
+
+.client-online-dot {
+  position: absolute;
+  bottom: 0;
+  right: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #22c55e;
+  border: 2px solid var(--bg-secondary);
+  animation: onlinePulse 2s ease-in-out infinite;
+}
+
+@keyframes onlinePulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.6); }
+  50% { box-shadow: 0 0 0 4px rgba(34, 197, 94, 0); }
+}
+
+/* 用户信息 */
+.client-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.client-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.client-signature {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.client-signature.muted {
+  font-style: italic;
+  opacity: 0.5;
+}
+
+/* 空状态 */
+.client-empty {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 24px 0;
+}
+
+.client-empty span {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
 }
 
 /* ==================== 标题栏 ==================== */

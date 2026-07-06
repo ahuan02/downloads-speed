@@ -33,8 +33,9 @@ const serverStatusApi = {
   disconnect: (): Promise<void> => ipcRenderer.invoke('server:disconnect'),
   sendMessage: (data: Record<string, unknown>): Promise<boolean> =>
     ipcRenderer.invoke('server:send', data),
+  ready: (): Promise<void> => ipcRenderer.invoke('server:ready'),
   onStatusChange: (callback: (info: { status: string; host: string; port: number; error?: string }) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, info: { status: string; host: string; port: number }): void => callback(info)
+    const handler = (_event: Electron.IpcRendererEvent, info: { status: string; host: string; port: number; error?: string }): void => callback(info)
     ipcRenderer.on('server:statusChange', handler)
     return () => { ipcRenderer.removeListener('server:statusChange', handler) }
   },
@@ -56,7 +57,7 @@ const downloadApi = {
   resumeDownload: (id: string): Promise<void> => ipcRenderer.invoke('download:resume', id),
   cancelDownload: (id: string): Promise<void> => ipcRenderer.invoke('download:cancel', id),
   deleteFile: (id: string): Promise<void> => ipcRenderer.invoke('download:deleteFile', id),
-  openFolder: (id: string): Promise<void> => ipcRenderer.invoke('download:openFolder', id),
+  openFolder: (id: string): Promise<{ success: boolean; exists: boolean; message?: string }> => ipcRenderer.invoke('download:openFolder', id),
   getTasks: (): Promise<DownloadTask[]> => ipcRenderer.invoke('download:getTasks'),
 
   // 事件监听（main → renderer）

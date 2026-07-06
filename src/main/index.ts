@@ -90,9 +90,9 @@ function createWindow(): void {
     downloadManager.deleteFile(id)
   })
 
-  // 打开文件夹
+  // 打开文件夹（返回结果让渲染层判断文件是否存在）
   ipcMain.handle('download:openFolder', (_event, id: string) => {
-    downloadManager.openFolder(id)
+    return downloadManager.openFolder(id)
   })
 
   // 获取所有任务
@@ -166,6 +166,11 @@ function createWindow(): void {
 
   ipcMain.handle('server:send', (_event, data: Record<string, unknown>) => {
     return serverConnector.send(data)
+  })
+
+  // renderer 注册好 message 监听器后调用，flush 缓冲区
+  ipcMain.handle('server:ready', () => {
+    serverConnector.markMessageListenerReady()
   })
 
   // 服务端状态变化 → 通知渲染进程

@@ -104,8 +104,14 @@ export class DownloadManager extends EventEmitter {
 
   setDownloadDir(dir: string): void {
     this.downloadDir = dir
-    if (!fs.existsSync(this.downloadDir)) {
-      fs.mkdirSync(this.downloadDir, { recursive: true })
+    if (!fs.existsSync(dir)) {
+      try {
+        fs.mkdirSync(dir, { recursive: true })
+        console.log('[DownloadManager] 自动创建目录:', dir)
+      } catch (err: any) {
+        console.error('[DownloadManager] 创建目录失败:', dir, err.message)
+        throw new Error(`无法创建下载目录: ${err.message}`)
+      }
     }
   }
 
@@ -256,6 +262,18 @@ export class DownloadManager extends EventEmitter {
       console.log(
         `[Download] 开始下载: ${finalFileName}, 大小=${totalSize}bytes, 线程=${effectiveThreads}`
       )
+
+      // 🔒 下载前确保目标目录存在（防止 setDownloadDir 后目录被手动删除）
+      const targetDir = path.dirname(savePath)
+      if (!fs.existsSync(targetDir)) {
+        try {
+          fs.mkdirSync(targetDir, { recursive: true })
+          console.log('[DownloadManager] 下载前自动创建目录:', targetDir)
+        } catch (err: any) {
+          throw new Error(`无法创建下载目录 "${targetDir}": ${err.message}`)
+        }
+      }
+
       // ★ 新的下载运行周期，递增代际
       task._runId = (task._runId || 0) + 1
       const myRunId = task._runId
@@ -637,6 +655,20 @@ export class DownloadManager extends EventEmitter {
 
     this.emit('task:updated', task)
 
+    // 🔒 恢复下载前确保目标目录存在
+    const resumeDir = path.dirname(task.savePath)
+    if (!fs.existsSync(resumeDir)) {
+      try {
+        fs.mkdirSync(resumeDir, { recursive: true })
+        console.log('[DownloadManager] 恢复下载前自动创建目录:', resumeDir)
+      } catch (err: any) {
+        task.status = 'failed'
+        task.error = `无法创建下载目录: ${err.message}`
+        this.emit('task:updated', task)
+        return
+      }
+    }
+
     const activeChunks: ActiveChunk[] = []
     this.activeDownloads.set(id, activeChunks)
 
@@ -774,12 +806,22 @@ export class DownloadManager extends EventEmitter {
   }
 
   // ---- 打开文件所在目录 ----
-  openFolder(id: string): void {
+  openFolder(id: string): { success: boolean; exists: boolean; message?: string } {
     const task = this.tasks.get(id)
-    if (!task) return
+    if (!task) return { success: false, exists: false, message: '任务不存在' }
+
+    // 先检查文件是否还存在（用户可能已手动删除）
+    if (!fs.existsSync(task.savePath)) {
+      // 文件已被手动删除，自动移除该任务
+      this.tasks.delete(id)
+      this.lastEmitTimeMap.delete(id)
+      this.emit('task:removed', id)
+      return { success: false, exists: false, message: '文件不存在，可能已被手动删除' }
+    }
 
     const { shell } = require('electron')
     shell.showItemInFolder(task.savePath)
+    return { success: true, exists: true }
   }
 
   // ---- 获取所有任务 ----

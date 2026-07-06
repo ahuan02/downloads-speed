@@ -26,7 +26,7 @@ interface DownloadApi {
   resumeDownload: (id: string) => Promise<void>
   cancelDownload: (id: string) => Promise<void>
   deleteFile: (id: string) => Promise<void>
-  openFolder: (id: string) => Promise<void>
+  openFolder: (id: string) => Promise<{ success: boolean; exists: boolean; message?: string }>
   getTasks: () => Promise<DownloadTask[]>
   onTaskCreated: (callback: (task: DownloadTask) => void) => () => void
   onTaskUpdated: (callback: (task: DownloadTask) => void) => () => void
