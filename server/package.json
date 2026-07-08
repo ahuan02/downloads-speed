@@ -3,9 +3,13 @@
   "version": "1.0.0",
   "description": "WebSocket 信令 + 群聊服务端",
   "private": true,
+  "main": "dist/index.js",
   "scripts": {
     "start": "tsx index.ts",
-    "dev": "tsx watch index.ts"
+    "dev": "tsx index.ts",
+    "watch": "tsx watch --ignore=*.log --ignore=node_modules --ignore=bore --ignore=uploads index.ts",
+    "build": "tsc -p tsconfig.json && node scripts/copy-bore.js",
+    "prod": "npm run build && node dist/index.js"
   },
   "dependencies": {
     "uuid": "^11.0.0",

@@ -54,13 +54,11 @@ function prefetchRoute(name: string): void {
   preloadRoute(name)
 }
 
-// 首屏渲染完成后，延迟预加载非当前路由的组件
+// 首屏渲染完成后立即预加载非当前路由组件，消除 chunk 加载延迟
 onMounted(() => {
-  setTimeout(() => {
-    const current = router.currentRoute.value.name as string
-    if (current !== 'chat') preloadRoute('chat')
-    if (current !== 'home') preloadRoute('home')
-  }, 500)
+  const current = router.currentRoute.value.name as string
+  if (current !== 'chat') preloadRoute('chat')
+  if (current !== 'home') preloadRoute('home')
 })
 
 </script>
@@ -90,7 +88,9 @@ onMounted(() => {
               <main class="app-content">
                 <router-view v-slot="{ Component, route: routeSlot }">
                   <Transition name="fade">
-                    <component :is="Component" :key="routeSlot.path" />
+                    <KeepAlive :include="['VideoChatView']">
+                      <component :is="Component" :key="routeSlot.path" />
+                    </KeepAlive>
                   </Transition>
                 </router-view>
               </main>

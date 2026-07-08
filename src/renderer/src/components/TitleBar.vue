@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, inject } from 'vue'
+import { ref, onMounted, onUnmounted, inject } from 'vue'
 import { NTooltip } from 'naive-ui'
 
 import { useI18n } from '../locales'
@@ -42,70 +42,92 @@ const isDark = inject<ReturnType<typeof ref>>('isDark', ref(true))
 const toggleLang = inject<() => void>('toggleLang', () => {})
 const isZh = inject<ReturnType<typeof ref>>('isZh', ref(true))
 
-// 服务端连接状态
-type ServerStatus = 'disconnected' | 'connecting' | 'connected'
-const serverStatus = ref<ServerStatus>('disconnected')
-const serverHost = ref('localhost')
-const serverPort = ref(9527)
-const serverDisplayUrl = computed(() => `${serverHost.value}:${serverPort.value}`)
+// ==================== 服务端连接 ====================
+const serverStatus = ref<'disconnected' | 'connecting' | 'connected'>('disconnected')
+const serverAddr = ref('')
+const showAddrDialog = ref(false)
+const addrInput = ref('')
 let unsubServerStatus: (() => void) | null = null
 
-function connectServer(): void {
-  if (!window.serverApi) return
-  window.serverApi.connect(`ws://${serverHost.value}:${serverPort.value}`)
+// 读取/初始化用户资料并发送 auth（让用户一连接就出现在在线列表）
+const STORAGE_PROFILE = 'chat_user_profile'
+
+function ensureProfileUserId(): string {
+  try {
+    const raw = localStorage.getItem(STORAGE_PROFILE)
+    let profile: { userId?: string; nickname?: string; avatar?: string; signature?: string } = {}
+    if (raw) profile = JSON.parse(raw)
+    if (!profile.userId) {
+      profile.userId = crypto.randomUUID()
+      localStorage.setItem(STORAGE_PROFILE, JSON.stringify(profile))
+    }
+    return profile.userId
+  } catch {
+    const id = crypto.randomUUID()
+    localStorage.setItem(STORAGE_PROFILE, JSON.stringify({ userId: id }))
+    return id
+  }
+}
+
+function sendAuthFromTitleBar(): void {
+  if (!window.serverApi || serverStatus.value !== 'connected') return
+  try {
+    const raw = localStorage.getItem(STORAGE_PROFILE)
+    let profile: { userId?: string; nickname?: string; avatar?: string; signature?: string } = {}
+    if (raw) profile = JSON.parse(raw)
+    const userId = ensureProfileUserId()
+    const fallbackName = userId.slice(0, 8)
+    const userName = profile.nickname || fallbackName
+    console.log('[TitleBar] 发 auth: userId=' + userId.slice(0, 8) + ', userName=' + userName)
+    window.serverApi.sendMessage({
+      type: 'auth',
+      payload: {
+        userId,
+        userName,
+        avatar: profile.avatar || '',
+        signature: profile.signature || ''
+      }
+    })
+  } catch { /* ignore */ }
 }
 
 onMounted(async () => {
+  serverAddr.value = localStorage.getItem('server_addr') || 'localhost:21789'
+
   if (!window.serverApi) return
 
-  const info = await window.serverApi.getStatus()
-  serverStatus.value = info.status as ServerStatus
-  serverHost.value = info.host || serverHost.value
-  serverPort.value = info.port || serverPort.value
-
-  if (serverStatus.value === 'disconnected') {
-    connectServer()
-  }
-
+  // 监听状态变化，连接成功后立即发 auth 让用户出现在在线列表
   unsubServerStatus = window.serverApi.onStatusChange((info) => {
-    serverStatus.value = info.status as ServerStatus
-    if (info.host) serverHost.value = info.host
-    if (info.port) serverPort.value = info.port
-    // 连接成功后自动发送 auth 认证
+    serverStatus.value = info.status as typeof serverStatus.value
     if (info.status === 'connected') {
-      sendAuth()
+      sendAuthFromTitleBar()
     }
   })
 
-  // 告诉 main 进程：renderer 已就绪，可以 flush 缓存
-  window.serverApi.ready()
-
-  // 如果已经连接了，直接发 auth
-  if (serverStatus.value === 'connected') {
-    sendAuth()
-  }
+  doConnect()
 })
 
-function sendAuth(): void {
+function doConnect(): void {
   if (!window.serverApi) return
-  const stored = localStorage.getItem('chat_user_profile')
-  let userName = 'Anonymous'
-  let userId: string | undefined
-  let avatar = ''
-  let signature = ''
-  if (stored) {
-    try {
-      const profile = JSON.parse(stored)
-      userName = profile.nickname || profile.userId?.slice(0, 8) || 'Anonymous'
-      userId = profile.userId
-      avatar = profile.avatar || ''
-      signature = profile.signature || ''
-    } catch { /* ignore */ }
-  }
-  window.serverApi.sendMessage({
-    type: 'auth',
-    payload: { userId, userName, avatar, signature }
-  })
+  const addr = serverAddr.value.trim()
+  if (!addr) return
+  const url = addr.startsWith('ws://') || addr.startsWith('wss://') ? addr : `ws://${addr}`
+  console.log('[TitleBar] 连接:', url)
+  window.serverApi.connect(url)
+}
+
+// 点击状态点 → 弹出改地址对话框
+function openAddrDialog(): void {
+  addrInput.value = serverAddr.value
+  showAddrDialog.value = true
+}
+function confirmAddr(): void {
+  const val = addrInput.value.trim()
+  if (!val) return
+  serverAddr.value = val
+  localStorage.setItem('server_addr', val)
+  showAddrDialog.value = false
+  doConnect()
 }
 
 onUnmounted(() => {
@@ -131,19 +153,67 @@ async function toggleAlwaysOnTop(): Promise<void> {
       </div>
     </div>
 
-    <!-- 服务端状态指示器 -->
+    <!-- 服务端连接状态 -->
     <NTooltip trigger="hover">
       <template #trigger>
-        <div
-      class="server-status-indicator"
-      :class="'status-' + serverStatus"
-    >
-      <span class="status-dot"></span>
-      <span class="status-label">{{ serverStatus === 'connected' ? '服务正常' : serverStatus === 'connecting' ? '检测中' : '服务离线' }}</span>
-    </div>
+        <div class="server-status-dot" :class="'dot-' + serverStatus" @click="openAddrDialog">
+          <span v-if="serverStatus === 'connecting'" class="btn-spinner"></span>
+        </div>
       </template>
-      {{ serverStatus === 'connected' ? '服务器已连接 · ' + serverDisplayUrl : serverStatus === 'connecting' ? '检测中... · ' + serverDisplayUrl : '服务器未连接 · ' + serverDisplayUrl }}
+      <span v-if="serverStatus === 'connected'">已连接 {{ serverAddr }}</span>
+      <span v-else-if="serverStatus === 'connecting'">连接中...</span>
+      <span v-else>未连接 {{ serverAddr }}</span>
     </NTooltip>
+
+    <!-- 改地址弹窗 -->
+    <Teleport to="body">
+      <Transition name="addr-dialog">
+        <div v-if="showAddrDialog" class="addr-overlay" @click.self="showAddrDialog = false">
+          <div class="addr-card">
+            <div class="addr-card-header">
+              <div class="addr-card-title-group">
+                <svg class="addr-card-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="2" width="20" height="8" rx="2" ry="2"/>
+                  <rect x="2" y="14" width="20" height="8" rx="2" ry="2"/>
+                  <line x1="6" y1="6" x2="6.01" y2="6"/>
+                  <line x1="6" y1="18" x2="6.01" y2="18"/>
+                </svg>
+                <span class="addr-card-title">服务器连接</span>
+              </div>
+              <button class="addr-close-btn" @click="showAddrDialog = false">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+            </div>
+            <div class="addr-card-body">
+              <div class="addr-input-label">WebSocket 地址</div>
+              <div class="addr-input-wrap">
+                <svg class="addr-input-prefix-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10"/>
+                  <path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                </svg>
+                <input
+                  v-model="addrInput"
+                  class="addr-input"
+                  placeholder="例如 localhost:21789 或 192.168.1.100:21789"
+                  @keyup.enter="confirmAddr"
+                  autofocus
+                />
+              </div>
+              <div class="addr-hint">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                输入服务器的 IP:端口 地址即可建立连接
+              </div>
+            </div>
+            <div class="addr-card-footer">
+              <button class="addr-btn addr-btn-cancel" @click="showAddrDialog = false">取消</button>
+              <button class="addr-btn addr-btn-confirm" @click="confirmAddr">连接</button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- 窗口置顶 -->
     <NTooltip trigger="hover">
@@ -448,73 +518,241 @@ async function toggleAlwaysOnTop(): Promise<void> {
   color: #fff;
 }
 
-/* ==================== 服务端状态指示器 ==================== */
-.server-status-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 6px;
-  margin-right: 4px;
-  -webkit-app-region: no-drag;
-  user-select: none;
-  transition: all 0.3s ease;
-}
+/* ==================== 服务端连接状态 ==================== */
 
-.status-dot {
-  width: 7px;
-  height: 7px;
+.server-status-dot {
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
+  margin-right: 8px;
   flex-shrink: 0;
-  transition: all 0.3s ease;
+  -webkit-app-region: no-drag;
+  cursor: pointer;
+  transition:
+    background 0.3s,
+    box-shadow 0.3s;
+}
+.server-status-dot:hover {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.15);
+}
+.dot-disconnected { background: #6b7280; }
+.dot-connecting { background: #f59e0b; display: flex; align-items: center; justify-content: center; }
+.dot-connected { background: #22c55e; box-shadow: 0 0 6px rgba(34, 197, 94, 0.4); }
+
+.btn-spinner {
+  width: 10px;
+  height: 10px;
+  border: 2px solid rgba(245, 158, 11, 0.3);
+  border-top-color: #f59e0b;
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }
 
-.status-label {
-  font-size: 11px;
+</style>
+
+<!-- 服务器地址弹窗样式（Teleport 到 body，不加 scoped） -->
+<style>
+.addr-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(4px);
+}
+
+.addr-card {
+  width: 380px;
+  background: var(--bg-secondary, #1e1e2e);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+}
+
+.addr-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 20px 12px;
+}
+
+.addr-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.addr-card-icon {
+  color: var(--accent, #6366f1);
+  flex-shrink: 0;
+}
+
+.addr-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary, #e0e0e0);
+}
+
+.addr-close-btn {
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted, #888);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s;
+}
+
+.addr-close-btn:hover {
+  background: var(--bg-card, rgba(255, 255, 255, 0.06));
+  color: var(--text-primary, #e0e0e0);
+}
+
+.addr-card-body {
+  padding: 0 20px 16px;
+}
+
+.addr-input-label {
+  font-size: 12px;
   font-weight: 500;
-  white-space: nowrap;
-  line-height: 1;
+  color: var(--text-muted, #888);
+  margin-bottom: 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
 }
 
-/* 离线: 红 */
-.status-disconnected {
-  background: rgba(239, 68, 68, 0.1);
-}
-.status-disconnected .status-dot {
-  background: #ef4444;
-  box-shadow: 0 0 4px rgba(239, 68, 68, 0.5);
-}
-.status-disconnected .status-label {
-  color: #f87171;
-}
-
-/* 检测中: 黄 */
-.status-connecting {
-  background: rgba(245, 158, 11, 0.1);
-}
-.status-connecting .status-dot {
-  background: #f59e0b;
-  animation: pulse-dot 1s ease-in-out infinite;
-}
-.status-connecting .status-label {
-  color: #fbbf24;
+.addr-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  height: 42px;
+  background: var(--bg-primary, #16162a);
+  border: 1px solid var(--border-card, rgba(255, 255, 255, 0.08));
+  border-radius: 10px;
+  transition: border-color 0.2s;
 }
 
-@keyframes pulse-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50%      { opacity: 0.4; transform: scale(0.7); }
+.addr-input-wrap:focus-within {
+  border-color: var(--accent, #6366f1);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12);
 }
 
-/* 在线: 绿 */
-.status-connected {
-  background: rgba(34, 197, 94, 0.1);
+.addr-input-prefix-icon {
+  color: var(--text-muted, #666);
+  flex-shrink: 0;
+  transition: color 0.2s;
 }
-.status-connected .status-dot {
-  background: #22c55e;
-  box-shadow: 0 0 4px rgba(34, 197, 94, 0.4);
+
+.addr-input-wrap:focus-within .addr-input-prefix-icon {
+  color: var(--accent, #6366f1);
 }
-.status-connected .status-label {
-  color: #4ade80;
+
+.addr-input {
+  flex: 1;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary, #e0e0e0);
+  font-size: 14px;
+  font-family: inherit;
+  outline: none;
+}
+
+.addr-input::placeholder {
+  color: var(--text-muted, #555);
+}
+
+.addr-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-muted, #666);
+  padding-left: 2px;
+}
+
+.addr-card-footer {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 12px 20px 18px;
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.05));
+}
+
+.addr-btn {
+  padding: 8px 20px;
+  border: none;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+  font-family: inherit;
+}
+
+.addr-btn-cancel {
+  background: var(--bg-card, rgba(255, 255, 255, 0.06));
+  color: var(--text-secondary, #aaa);
+}
+
+.addr-btn-cancel:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  color: var(--text-primary, #e0e0e0);
+}
+
+.addr-btn-confirm {
+  background: var(--accent, #6366f1);
+  color: #fff;
+}
+
+.addr-btn-confirm:hover {
+  background: var(--accent-hover, #818cf8);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+}
+
+/* 弹窗进出动画 */
+.addr-dialog-enter-active {
+  transition: all 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.addr-dialog-leave-active {
+  transition: all 0.15s ease;
+}
+.addr-dialog-enter-from {
+  opacity: 0;
+}
+.addr-dialog-enter-from .addr-card {
+  transform: scale(0.92) translateY(12px);
+  opacity: 0;
+}
+.addr-dialog-leave-to {
+  opacity: 0;
+}
+.addr-dialog-leave-to .addr-card {
+  transform: scale(0.95) translateY(6px);
+  opacity: 0;
+}
+.addr-dialog-enter-to .addr-card,
+.addr-dialog-leave-from .addr-card {
+  transform: scale(1) translateY(0);
+  opacity: 1;
+}
+.addr-dialog-enter-active .addr-card {
+  transition: all 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.addr-dialog-leave-active .addr-card {
+  transition: all 0.15s ease;
 }
 </style>

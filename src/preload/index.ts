@@ -34,6 +34,7 @@ const serverStatusApi = {
   sendMessage: (data: Record<string, unknown>): Promise<boolean> =>
     ipcRenderer.invoke('server:send', data),
   ready: (): Promise<void> => ipcRenderer.invoke('server:ready'),
+  markShutdown: (): Promise<void> => ipcRenderer.invoke('server:markShutdown'),
   onStatusChange: (callback: (info: { status: string; host: string; port: number; error?: string }) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, info: { status: string; host: string; port: number; error?: string }): void => callback(info)
     ipcRenderer.on('server:statusChange', handler)
@@ -118,6 +119,9 @@ if (process.contextIsolated) {
     contextBridge.exposeInMainWorld('windowControls', windowControls)
     contextBridge.exposeInMainWorld('downloadApi', downloadApi)
     contextBridge.exposeInMainWorld('serverApi', serverStatusApi)
+    contextBridge.exposeInMainWorld('networkApi', {
+      getLanIp: (): Promise<string> => ipcRenderer.invoke('network:getLanIp')
+    })
     contextBridge.exposeInMainWorld('dialogApi', {
       openImage: (): Promise<string | null> => ipcRenderer.invoke('dialog:openImage')
     })
@@ -133,6 +137,10 @@ if (process.contextIsolated) {
   window.downloadApi = downloadApi
   // @ts-ignore
   window.serverApi = serverStatusApi
+  // @ts-ignore
+  window.networkApi = {
+    getLanIp: (): Promise<string> => ipcRenderer.invoke('network:getLanIp')
+  }
   // @ts-ignore
   window.dialogApi = {
     openImage: (): Promise<string | null> => ipcRenderer.invoke('dialog:openImage')

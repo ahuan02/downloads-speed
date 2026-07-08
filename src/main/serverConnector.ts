@@ -16,15 +16,16 @@ export interface ServerStatusInfo {
 class ServerConnector extends EventEmitter {
   private _status: ServerStatus = 'disconnected'
   private _host = 'localhost'
-  private _port = 9527
+  private _port = 21789
   private ws: WebSocket | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectDelay = 1000
   private intentionallyStopped = false
-  // 缓存连接成功后到首个 message 监听器注册前到达的消息，避免丢消息
+
+  /** 消息缓冲：renderer 未就绪时缓存 WS 消息，就绪后 flush */
   private messageBuffer: Record<string, unknown>[] = []
-  private hasMessageListener = false
+  private rendererReady = false
 
   get status(): ServerStatus {
     return this._status
@@ -34,28 +35,28 @@ class ServerConnector extends EventEmitter {
     return { status: this._status, host: this._host, port: this._port }
   }
 
-  /** 标记 renderer 已准备好接收消息，flush 缓冲 */
+  /** 标记 renderer 已准备好接收消息（注册了 onMessage 监听器），flush 缓冲区 */
   markMessageListenerReady(): void {
-    this.hasMessageListener = true
-    const buffered = this.messageBuffer
-    this.messageBuffer = []
-    for (const msg of buffered) {
-      this.emit('message', msg)
+    this.rendererReady = true
+    if (this.messageBuffer.length > 0) {
+      console.log(`[serverConnector] renderer 就绪，flush ${this.messageBuffer.length} 条缓存消息`)
+      for (const msg of this.messageBuffer) {
+        this.emit('message', msg)
+      }
+      this.messageBuffer = []
     }
   }
 
   /** 连接聊天服务端 */
   connect(url: string): void {
     this.intentionallyStopped = false
-    this.hasMessageListener = false
-    this.messageBuffer = []
     try {
       const u = new URL(url)
       this._host = u.hostname || 'localhost'
-      this._port = parseInt(u.port) || 9527
+      this._port = parseInt(u.port) || 21789
     } catch {
       this._host = 'localhost'
-      this._port = 9527
+      this._port = 21789
     }
 
     this.realConnect()
@@ -76,9 +77,24 @@ class ServerConnector extends EventEmitter {
 
   /** 断开连接 */
   disconnect(): void {
+    console.log('[serverConnector] disconnect() 被调用')
     this.intentionallyStopped = true
-    this.cleanup()
+    this.clearReconnect()
+    if (this.ws) {
+      try {
+        this.ws.close()
+      } catch { /* ignore */ }
+      this.ws = null
+    }
     this.setStatus('disconnected')
+  }
+
+  /** 服务端主动关闭时调用，禁止重连 */
+  markServerShutdown(): void {
+    this.intentionallyStopped = true
+    this.clearReconnect()
+    // 不关闭连接，服务端会自己关闭
+    this.setStatus('disconnected', '服务器已关闭')
   }
 
   // ---- 内部 ----
@@ -87,6 +103,9 @@ class ServerConnector extends EventEmitter {
     if (this.intentionallyStopped) return
 
     this.cleanup()
+    // 新连接开始时重置就绪标志和缓冲区
+    this.rendererReady = false
+    this.messageBuffer = []
     this.setStatus('connecting')
 
     const wsUrl = `ws://${this._host}:${this._port}`
@@ -99,7 +118,11 @@ class ServerConnector extends EventEmitter {
       return
     }
 
-    this.ws.on('open', () => {
+    // 捕获当前 WS 引用，回调里用它判断是否是「已废弃的旧连接」
+    const ws = this.ws
+
+    ws.on('open', () => {
+      if (this.ws !== ws) return
       this.setStatus('connected')
       this.reconnectDelay = 1000 // 重置退避
 
@@ -111,32 +134,39 @@ class ServerConnector extends EventEmitter {
       }, 15000)
     })
 
-    this.ws.on('close', (code) => {
+    ws.on('close', (code) => {
+      if (this.ws !== ws) return // 废弃的旧连接，忽略
       if (!this.intentionallyStopped) {
         this.setStatus('disconnected', `连接关闭 (code: ${code})`)
         this.scheduleReconnect()
       }
     })
 
-    this.ws.on('error', (err) => {
+    ws.on('error', (err) => {
+      if (this.ws !== ws) return // 废弃的旧连接，忽略
       if (!this.intentionallyStopped) {
         this.setStatus('disconnected', err.message)
         this.scheduleReconnect()
       }
     })
 
-    // 服务端发来的消息
-    this.ws.on('message', (data) => {
+    // 服务端发来的消息：
+    // - 如果 renderer 已就绪（onMessage 监听器已注册），直接 emit
+    // - 否则缓冲起来，等 renderer 调用 ready() 时 flush
+    ws.on('message', (data) => {
+      if (this.ws !== ws) return
       try {
         const parsed = JSON.parse(data.toString())
-        if (this.hasMessageListener) {
+        if (this.rendererReady) {
           this.emit('message', parsed)
         } else {
-          // renderer 还没注册监听器，缓存一下
-          this.messageBuffer.push(parsed)
-          if (this.messageBuffer.length > 100) {
-            // 防止无限增长
+          // 限制缓冲区大小，防止内存泄露
+          if (this.messageBuffer.length < 200) {
+            this.messageBuffer.push(parsed)
+          } else {
+            console.warn('[serverConnector] 消息缓冲区已满 (200)，丢弃旧消息')
             this.messageBuffer.shift()
+            this.messageBuffer.push(parsed)
           }
         }
       } catch {
@@ -144,7 +174,7 @@ class ServerConnector extends EventEmitter {
       }
     })
 
-    this.ws.on('pong', () => {
+    ws.on('pong', () => {
       // 心跳回包，连接正常
     })
   }
@@ -167,7 +197,8 @@ class ServerConnector extends EventEmitter {
     }
     if (this.ws) {
       try {
-        this.ws.removeAllListeners()
+        // 不调 removeAllListeners，否则会删掉 ws 库的内部协议处理器
+        // 导致 close() 无法正常完成关闭握手，服务端收不到断开通知
         this.ws.close()
       } catch { /* ignore */ }
       this.ws = null

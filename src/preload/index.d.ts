@@ -51,11 +51,16 @@ declare global {
       connect: (url: string) => Promise<void>
       disconnect: () => Promise<void>
       sendMessage: (data: Record<string, unknown>) => Promise<boolean>
+      ready: () => Promise<void>
+      markShutdown: () => Promise<void>
       onStatusChange: (callback: (info: { status: string; host: string; port: number; error?: string }) => void) => () => void
       onMessage: (callback: (msg: Record<string, unknown>) => void) => () => void
     }
     dialogApi: {
       openImage: () => Promise<string | null>
+    }
+    networkApi: {
+      getLanIp: () => Promise<string>
     }
   }
 }

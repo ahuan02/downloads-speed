@@ -2,6 +2,7 @@ import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
 import { join, extname, dirname } from 'path'
 import { readFileSync } from 'fs'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
+import { networkInterfaces } from 'os'
 import icon from '../../resources/icon.png?asset'
 import { downloadManager } from './downloadManager'
 import { serverConnector } from './serverConnector'
@@ -47,6 +48,9 @@ function createWindow(): void {
 
   mainWindow.on('maximize', () => mainWindow.webContents.send('window:maximizeChange', true))
   mainWindow.on('unmaximize', () => mainWindow.webContents.send('window:maximizeChange', false))
+
+  // 获取本机局域网 IP
+  ipcMain.handle('network:getLanIp', () => getLanIp())
 
   // 窗口置顶
   ipcMain.handle('window:isAlwaysOnTop', () => mainWindow.isAlwaysOnTop())
@@ -173,6 +177,11 @@ function createWindow(): void {
     serverConnector.markMessageListenerReady()
   })
 
+  // 服务端主动关闭，标记禁止重连
+  ipcMain.handle('server:markShutdown', () => {
+    serverConnector.markServerShutdown()
+  })
+
   // 服务端状态变化 → 通知渲染进程
   serverConnector.on('status-change', (info) => {
     if (!mainWindow.isDestroyed()) {
@@ -209,6 +218,23 @@ function createWindow(): void {
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+
+  // 页面加载完成后，由渲染进程发起连接（支持自定义地址）
+}
+
+/** 获取本机局域网 IPv4 地址 */
+function getLanIp(): string {
+  const interfaces = networkInterfaces()
+  for (const [, addrs] of Object.entries(interfaces)) {
+    if (!addrs) continue
+    for (const addr of addrs) {
+      // 跳过内部回环地址和 IPv6
+      if (addr.family === 'IPv4' && !addr.internal) {
+        return addr.address
+      }
+    }
+  }
+  return '127.0.0.1'
 }
 
 // 禁用 GPU 着色器磁盘缓存，消除 Windows "拒绝访问" 错误

@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted, nextTick, computed } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, nextTick, computed, watch } from 'vue'
 import { NTooltip } from 'naive-ui'
+
+defineOptions({ name: 'VideoChatView' })
 
 // ==================== 用户资料 ====================
 interface UserProfile {
@@ -21,7 +23,20 @@ function loadProfile(): UserProfile {
 }
 
 function saveProfile(p: UserProfile): void {
-  localStorage.setItem(STORAGE_PROFILE, JSON.stringify(p))
+  // 避免将超大 base64 写入 localStorage 导致 QuotaExceededError
+  const toSave = { ...p }
+  if (toSave.avatar && toSave.avatar.startsWith('data:image/')) {
+    // base64 过大时不写入 localStorage，只保留服务端 URL 或空字符串
+    if (toSave.avatar.length > 50_000) {
+      console.warn(`[Chat] 头像 base64 过大 (${toSave.avatar.length} bytes)，不写入 localStorage，待服务端返回 URL 后再写入`)
+      return
+    }
+  }
+  try {
+    localStorage.setItem(STORAGE_PROFILE, JSON.stringify(toSave))
+  } catch (err) {
+    console.warn('[Chat] localStorage 写入失败（配额已满）:', err)
+  }
 }
 
 const profile = reactive<UserProfile>(loadProfile())
@@ -67,6 +82,52 @@ function closeProfileModal(): void {
   showProfileModal.value = false
 }
 
+/** 压缩头像图片：限制最大宽度 200px，输出 JPEG 质量 0.8，防止超大 base64 导致渲染阻塞 */
+async function compressAvatarImage(dataUrl: string, maxWidth = 200): Promise<string> {
+  return new Promise((resolve) => {
+    // 5 秒超时兜底，防止图片解码卡死
+    const timeout = setTimeout(() => {
+      console.warn('[Chat] 头像压缩超时，使用原始数据（截断）')
+      resolve(dataUrl.slice(0, 50_000))
+    }, 5000)
+
+    const img = new Image()
+    img.onload = () => {
+      clearTimeout(timeout)
+      try {
+        const canvas = document.createElement('canvas')
+        let w = img.width
+        let h = img.height
+        if (w > maxWidth) {
+          h = Math.round((h * maxWidth) / w)
+          w = maxWidth
+        }
+        if (w === 0 || h === 0) { resolve(dataUrl.slice(0, 50_000)); return }
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          // canvas 上下文获取失败（可能 GPU 资源耗尽），返回截断的原始数据兜底
+          console.warn('[Chat] canvas 2d 上下文不可用，返回原始数据截断')
+          resolve(dataUrl.slice(0, 50_000))
+          return
+        }
+        ctx.drawImage(img, 0, 0, w, h)
+        resolve(canvas.toDataURL('image/jpeg', 0.8))
+      } catch (err) {
+        console.warn('[Chat] 头像压缩异常:', err)
+        resolve(dataUrl.slice(0, 50_000))
+      }
+    }
+    img.onerror = () => {
+      clearTimeout(timeout)
+      console.warn('[Chat] 头像图片解码失败，无法压缩')
+      resolve('')
+    }
+    img.src = dataUrl
+  })
+}
+
 async function pickAvatar(): Promise<void> {
   if (!window.dialogApi) {
     console.warn('[Chat] dialogApi 不可用，请重启应用')
@@ -74,55 +135,33 @@ async function pickAvatar(): Promise<void> {
   }
   const dataUrl = await window.dialogApi.openImage()
   if (dataUrl) {
-    // 先本地预览 base64
-    editAvatar.value = dataUrl
-    // 上传到服务端获取持久化 URL
+    // 先压缩再显示，防止超大原图导致页面渲染阻塞（卡住无法点击）
+    const compressed = await compressAvatarImage(dataUrl)
+    editAvatar.value = compressed
+    // 上传压缩后的头像到服务端获取持久化 URL
     if (serverConnected.value) {
-      const url = await uploadAvatarToServer(dataUrl)
+      const url = await uploadAvatarToServer(compressed)
       if (url) {
         editAvatar.value = url
       }
     }
-    // 立即保存到 profile 并通知服务端（不等点"完成"）
-    onProfileFieldChange()
   }
-}
-
-let profileSaveTimer: ReturnType<typeof setTimeout> | null = null
-
-function onProfileFieldChange(): void {
-  profile.avatar = editAvatar.value
-  profile.nickname = editNickname.value
-  profile.signature = editSignature.value
-  saveProfile(profile)
-
-  // 防抖发送昵称更新到服务端
-  if (profileSaveTimer) clearTimeout(profileSaveTimer)
-  profileSaveTimer = setTimeout(() => {
-    window.serverApi?.sendMessage({
-      type: 'profile_update',
-      payload: {
-        userId: profile.userId,
-        nickname: profile.nickname,
-        signature: profile.signature,
-        avatar: profile.avatar
-      }
-    })
-  }, 500)
 }
 
 function closeAndSave(): void {
-  // 关闭时立即同步一次（即使没在防抖窗口内也保证保存）
-  if (profileSaveTimer) {
-    clearTimeout(profileSaveTimer)
-    profileSaveTimer = null
+  try {
+    // 昵称为空则自动填充 UUID 前 8 位
+    const nicknameToSave = editNickname.value.trim() || profile.userId.slice(0, 8)
+    profile.avatar = editAvatar.value
+    profile.nickname = nicknameToSave
+    profile.signature = editSignature.value.trim()
+    saveProfile(profile)
+    sendProfileUpdate()
+  } catch (err) {
+    console.warn('[Chat] 保存资料失败:', err)
+  } finally {
+    closeProfileModal()
   }
-  profile.avatar = editAvatar.value
-  profile.nickname = editNickname.value
-  profile.signature = editSignature.value
-  saveProfile(profile)
-  sendProfileUpdate()
-  closeProfileModal()
 }
 
 // 读取头像首字母
@@ -147,15 +186,39 @@ interface OnlineUser {
   signature: string
   entering?: boolean       // 入场动画状态
   leaving?: boolean        // 离场动画状态
+  isSelf?: boolean         // 是否是自己
 }
 
 const onlineUsers = ref<OnlineUser[]>([])
 const showClientList = ref(true) // 默认展开
-const clientCount = computed(() => onlineUsers.value.length)
+// 包含自己在内的总在线数（包含我），未连接时显示 0
+const clientCount = computed(() => serverConnected.value ? onlineUsers.value.length + 1 : 0)
 
 function toggleClientList(): void {
   showClientList.value = !showClientList.value
 }
+
+// 服务端为本次连接生成的 userId（每连接独立，welcome 消息里带回）
+// 用于在房间列表中识别"自己"的那个连接 — 不能用 profile.userId，
+// 因为服务端的 userId 是按连接 uuidv4() 生成的，与 profile.userId 对不上
+const myConnectionId = ref('')
+
+// 判断某个 userId 是否代表自己（本连接的连接 ID）
+function isSelfUserId(uid: string): boolean {
+  if (!uid || !myConnectionId.value) return false
+  return uid === myConnectionId.value
+}
+
+// 自己的在线信息（用于左侧列表显示"我"）
+const selfOnlineUser = computed<OnlineUser>(() => ({
+  userId: profile.userId,
+  userName: displayName.value,
+  avatar: profile.avatar,
+  signature: profile.signature,
+  isSelf: true,
+  entering: false,
+  leaving: false
+}))
 
 const welcomeName = computed(() => profile.nickname || profile.userId.slice(0, 8) || '新朋友')
 
@@ -178,8 +241,111 @@ function ensureWelcome(): void {
 }
 
 const inputText = ref('')
+const inputEl = ref<HTMLTextAreaElement | null>(null)
 const messageListEl = ref<HTMLElement | null>(null)
 const welcomeInserted = ref(false)
+
+// ==================== 输入区域可拖拽分割线（15vh ~ 30vh） ====================
+const inputAreaHeight = ref(20) // vh
+let isResizingInput = false
+
+function onInputResizeStart(e: MouseEvent): void {
+  isResizingInput = true
+  document.addEventListener('mousemove', onInputResizeMove)
+  document.addEventListener('mouseup', onInputResizeEnd)
+  document.body.style.cursor = 'ns-resize'
+  document.body.style.userSelect = 'none'
+  e.preventDefault()
+}
+
+function onInputResizeMove(e: MouseEvent): void {
+  if (!isResizingInput) return
+  const vh = ((window.innerHeight - e.clientY) / window.innerHeight) * 100
+  inputAreaHeight.value = Math.max(15, Math.min(30, vh))
+}
+
+function onInputResizeEnd(): void {
+  isResizingInput = false
+  document.removeEventListener('mousemove', onInputResizeMove)
+  document.removeEventListener('mouseup', onInputResizeEnd)
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+}
+
+// ==================== 防抖「正在输入」状态 ====================
+const typingUsers = ref<Map<string, string>>(new Map())  // userId → userName
+let typingSendTimer: ReturnType<typeof setTimeout> | null = null
+let typingClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function sendTypingStatus(): void {
+  if (!window.serverApi || !serverConnected.value) return
+  window.serverApi.sendMessage({ type: 'typing', payload: {} })
+}
+
+function onInputWithDebounce(): void {
+  // 每 600ms 只发一次 typing 状态
+  if (typingSendTimer) clearTimeout(typingSendTimer)
+  typingSendTimer = setTimeout(sendTypingStatus, 600)
+
+  // 4s 无输入后清除自己的 typing 状态（本质靠服务端不推送，客户端超时清理）
+  if (typingClearTimer) clearTimeout(typingClearTimer)
+  typingClearTimer = setTimeout(() => {
+    // typing 状态自然过期，不主动发 stop
+  }, 4000)
+}
+
+// ==================== 输入框自适应高度（RAF 批处理防抖） ====================
+let inputResizeRaf: number | null = null
+function onInputResize(): void {
+  // 输入时触发防抖 typing
+  if (inputText.value.trim()) {
+    onInputWithDebounce()
+  }
+  // 用 requestAnimationFrame 批处理高度计算，避免每按键都触发 layout 重排
+  if (inputResizeRaf) return
+  inputResizeRaf = requestAnimationFrame(() => {
+    const el = inputEl.value
+    if (el) {
+      el.style.height = 'auto'
+      el.style.height = Math.min(el.scrollHeight, Math.floor(window.innerHeight * 0.2)) + 'px'
+    }
+    inputResizeRaf = null
+  })
+}
+
+// Enter 发送，Shift+Enter 换行
+function onEnterSend(e: KeyboardEvent): void {
+  if (e.shiftKey) return
+  e.preventDefault()
+  if (serverConnected.value) sendMessage()
+}
+
+// ==================== 新消息提示（滚动不在底部时悬浮按钮） ====================
+const newMessageCount = ref(0)
+const isAtBottom = ref(true)
+
+function checkAtBottom(): void {
+  const el = messageListEl.value
+  if (!el) return
+  isAtBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+}
+
+function onMessageListScroll(): void {
+  checkAtBottom()
+  // 用户自己滚到底部时自动清除计数
+  if (isAtBottom.value) {
+    newMessageCount.value = 0
+  }
+}
+
+// ==================== 正在输入指示 ====================
+const typingText = computed(() => {
+  const names = [...typingUsers.value.values()]
+  if (names.length === 0) return ''
+  if (names.length === 1) return `${names[0]} 正在输入...`
+  if (names.length <= 3) return `${names.join('、')} 正在输入...`
+  return `${names.length} 人正在输入...`
+})
 
 // ==================== 底部工具栏：表情面板 ====================
 const showEmoji = ref(false)
@@ -217,27 +383,59 @@ const emojiCategories = [
   }
 ]
 
-function toggleEmoji(): void {
-  showEmoji.value = !showEmoji.value
-}
-
 function insertEmoji(emoji: string): void {
   inputText.value += emoji
+}
+
+let emojiHideTimer: ReturnType<typeof setTimeout> | null = null
+
+function openEmoji(): void {
+  if (emojiHideTimer) { clearTimeout(emojiHideTimer); emojiHideTimer = null }
+  showEmoji.value = true
+}
+
+function keepEmojiOpen(): void {
+  if (emojiHideTimer) { clearTimeout(emojiHideTimer); emojiHideTimer = null }
+}
+
+function scheduleEmojiHide(): void {
+  emojiHideTimer = setTimeout(() => {
+    showEmoji.value = false
+  }, 250)
 }
 
 function popEmojiCat(idx: number): void {
   activeEmojiCat.value = idx
 }
 
-function onDocumentClick(e: MouseEvent): void {
-  if (!showEmoji.value) return
-  const el = emojiPanelRef.value
-  if (el && !el.contains(e.target as Node)) {
-    showEmoji.value = false
+// ==================== 图片消息 ====================
+/** 上传图片到服务端，返回 URL 路径；失败则返回 null */
+async function uploadImageToServer(dataUrl: string): Promise<string | null> {
+  try {
+    const uploadUrl = `${serverBaseUrl.value}/api/upload-image`
+    console.log('[Chat] 上传图片到:', uploadUrl)
+    const resp = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dataUrl })
+    })
+    if (!resp.ok) {
+      const errorText = await resp.text().catch(() => '')
+      console.warn('[Chat] 图片上传失败:', resp.status, errorText)
+      return null
+    }
+    const data = (await resp.json()) as { url?: string; error?: string }
+    if (data.error) {
+      console.warn('[Chat] 图片上传失败:', data.error)
+      return null
+    }
+    return data.url || null
+  } catch (err) {
+    console.warn('[Chat] 图片上传异常:', err)
+    return null
   }
 }
 
-// ==================== 图片消息 ====================
 async function pickChatImage(): Promise<void> {
   if (!window.dialogApi) {
     console.warn('[Chat] dialogApi 不可用，请重启应用')
@@ -245,6 +443,11 @@ async function pickChatImage(): Promise<void> {
   }
   const dataUrl = await window.dialogApi.openImage()
   if (!dataUrl) return
+
+  if (!serverConnected.value) {
+    console.warn('[Chat] 未连接服务端，无法发送图片')
+    return
+  }
 
   if (!welcomeInserted.value) {
     ensureWelcome()
@@ -254,6 +457,27 @@ async function pickChatImage(): Promise<void> {
   const now = new Date()
   const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 
+  // 1. 上传图片到服务端拿 URL
+  const imageUrl = await uploadImageToServer(dataUrl)
+  if (!imageUrl) {
+    messages.value.push({
+      id: `sys_${Date.now()}`,
+      senderId: 'server',
+      senderName: '系统',
+      senderAvatar: '',
+      isMe: false,
+      content: '图片上传失败',
+      time
+    })
+    scrollToBottom()
+    return
+  }
+
+  // 2. 本地立即显示（用完整 URL）
+  const fullImageUrl = imageUrl.startsWith('http')
+    ? imageUrl
+    : serverBaseUrl.value + imageUrl
+
   messages.value.push({
     id: `msg_${Date.now()}`,
     senderId: profile.userId,
@@ -262,24 +486,50 @@ async function pickChatImage(): Promise<void> {
     isMe: true,
     content: '',
     time,
-    image: dataUrl
+    image: fullImageUrl
   })
 
-  // 通知服务端发送了图片
+  // 3. 通知服务端广播图片 URL 给其他人
   window.serverApi?.sendMessage({
     type: 'file',
-    payload: { fileName: '📷 图片', fileSize: dataUrl.length, fileType: 'image' }
+    payload: {
+      fileName: '📷 图片',
+      fileSize: dataUrl.length,
+      fileType: 'image',
+      imageUrl
+    }
   })
 
   scrollToBottom()
 }
 
-function scrollToBottom(): void {
+// ==================== 图片预览 ====================
+const previewImage = ref('')
+
+function openImagePreview(src: string): void {
+  previewImage.value = src
+}
+
+function closeImagePreview(): void {
+  previewImage.value = ''
+}
+
+function scrollToBottom(smooth = false): void {
   nextTick(() => {
     if (messageListEl.value) {
-      messageListEl.value.scrollTop = messageListEl.value.scrollHeight
+      messageListEl.value.scrollTo({
+        top: messageListEl.value.scrollHeight,
+        behavior: smooth ? 'smooth' : 'auto'
+      })
+      newMessageCount.value = 0
+      isAtBottom.value = true
     }
   })
+}
+
+// 点击悬浮按钮：滚动到底部并丝滑过渡
+function scrollToBottomSmooth(): void {
+  scrollToBottom(true)
 }
 
 function sendMessage(): void {
@@ -318,6 +568,15 @@ function sendMessage(): void {
   })
 
   inputText.value = ''
+  // 停止 typing 状态
+  if (typingSendTimer) { clearTimeout(typingSendTimer); typingSendTimer = null }
+  if (typingClearTimer) { clearTimeout(typingClearTimer); typingClearTimer = null }
+  // 重置输入框高度
+  nextTick(() => {
+    if (inputEl.value) {
+      inputEl.value.style.height = 'auto'
+    }
+  })
   scrollToBottom()
 }
 
@@ -346,8 +605,8 @@ function showHoverCard(e: MouseEvent, msg: Message): void {
   hoverCard.x = rect.left
   hoverCard.y = rect.top - 8
   hoverCard.senderId = msg.senderId
-  hoverCard.senderName = msg.senderName
-  hoverCard.senderAvatar = msg.senderAvatar
+  hoverCard.senderName = getMsgName(msg)
+  hoverCard.senderAvatar = getMsgAvatar(msg)
   hoverCard.visible = true
 }
 
@@ -359,6 +618,28 @@ function hideHoverCard(): void {
 
 function keepHoverCard(): void {
   if (hideTimer) clearTimeout(hideTimer)
+}
+
+// ==================== 头像大图预览 ====================
+const avatarPreviewVisible = ref(false)
+const avatarPreviewData = reactive({
+  avatar: '',
+  name: '',
+  letter: '',
+  color: ''
+})
+function openAvatarPreview(): void {
+  if (!hoverCard.senderAvatar) return
+  avatarPreviewData.avatar = resolveAvatarUrl(hoverCard.senderAvatar)
+  avatarPreviewData.name = hoverCard.senderName
+  avatarPreviewData.letter = senderLetter(hoverCard.senderName)
+  avatarPreviewData.color = senderColor(hoverCard.senderId)
+  avatarPreviewVisible.value = true
+  // 预览打开后隐藏 hover 卡片
+  hoverCard.visible = false
+}
+function closeAvatarPreview(): void {
+  avatarPreviewVisible.value = false
 }
 
 // ==================== 生成颜色 ====================
@@ -438,20 +719,46 @@ function getUserAvatar(userId: string): string {
   return findUser(userId)?.avatar || ''
 }
 
+// 响应式获取某条消息最终应该显示的头像 URL
+// 自己发的 → profile.avatar（最新）
+// 别人发的 → onlineUsers 缓存中的最新
+function getMsgAvatar(msg: Message): string {
+  if (msg.isMe) return profile.avatar
+  return findUser(msg.senderId)?.avatar || msg.senderAvatar
+}
+
+function getMsgName(msg: Message): string {
+  if (msg.isMe) return displayName.value
+  return findUser(msg.senderId)?.userName || msg.senderName
+}
+
 // ==================== 接收服务端消息 ====================
 function handleServerMessage(msg: Record<string, unknown>): void {
   const type = msg.type as string
   const payload = msg.payload as Record<string, unknown>
 
+  // 调试日志：收到每条消息的类型
+  if (type === 'system') {
+    console.log(`[VideoChat] 收到 system 消息: action=${payload.action}, userId=${payload.userId}, myConnId=${myConnectionId.value || '(空)'}`)
+  } else {
+    console.log(`[VideoChat] 收到消息: type=${type}`)
+  }
+
   switch (type) {
     case 'system': {
       const action = payload.action as string
       if (action === 'welcome') {
+        // 记录服务端给本次连接分配的 userId，用于从房间列表中识别"自己"
+        const myId = payload.userId as string
+        if (myId) myConnectionId.value = myId
+
         // 初始化在线用户列表
         const users = (payload.roomUsers as OnlineUser[]) || []
-        // 移除自己
+        console.log(`[VideoChat] welcome: myId=${myConnectionId.value}, 收到 ${users.length} 个用户:`,
+          users.map(u => `${u.userName}(${u.userId.slice(0, 8)})`).join(', '))
+        // 移除自己（本连接的服务端 userId）
         const newList = users
-          .filter((u) => u.userId !== profile.userId)
+          .filter((u) => !isSelfUserId(u.userId))
           .map((u) => ({ ...u, entering: false, leaving: false }))
         onlineUsers.value = newList
         // 对每个用户做进场动画
@@ -461,7 +768,7 @@ function handleServerMessage(msg: Record<string, unknown>): void {
       } else if (action === 'user-joined') {
         const newUser = payload.user as OnlineUser
         if (!newUser || !newUser.userId) return
-        if (newUser.userId === profile.userId) return
+        if (isSelfUserId(newUser.userId)) return
         // 检查是否已存在
         const existIdx = onlineUsers.value.findIndex((u) => u.userId === newUser.userId)
         if (existIdx !== -1) {
@@ -486,7 +793,6 @@ function handleServerMessage(msg: Record<string, unknown>): void {
           content: `${newUser.userName || newUser.userId.slice(0, 8)} 加入了群聊`,
           time: formatTime()
         })
-        scrollToBottom()
       } else if (action === 'user-left') {
         const leftId = payload.userId as string
         const leftName = (payload.userName as string) || leftId.slice(0, 8)
@@ -508,11 +814,16 @@ function handleServerMessage(msg: Record<string, unknown>): void {
           content: `${leftName} 离开了群聊`,
           time: formatTime()
         })
-        scrollToBottom()
       } else if (action === 'room-users') {
+        // 记录服务端给本次连接分配的 userId（welcome 之外的兜底来源）
+        const myId = payload.userId as string
+        if (myId) myConnectionId.value = myId
+
         // 全量更新在线列表
         const users = (payload.roomUsers as OnlineUser[]) || []
-        const incoming = users.filter((u) => u.userId !== profile.userId)
+        console.log(`[VideoChat] room-users: myId=${myConnectionId.value}, 收到 ${users.length} 个用户:`,
+          users.map(u => `${u.userName}(${u.userId.slice(0, 8)})`).join(', '))
+        const incoming = users.filter((u) => !isSelfUserId(u.userId))
         // 合并：保留已有用户的 entering/leaving 状态，更新资料
         const next: OnlineUser[] = []
         for (const u of incoming) {
@@ -529,6 +840,30 @@ function handleServerMessage(msg: Record<string, unknown>): void {
           }
         }
         onlineUsers.value = next
+      } else if (action === 'typing') {
+        const typingId = payload.userId as string
+        const typingName = (payload.userName as string) || ''
+        if (isSelfUserId(typingId) || !typingId || !typingName) return
+        typingUsers.value.set(typingId, typingName)
+        // 2s 后自动清除（如果没收到新 typing 就消失）
+        setTimeout(() => {
+          typingUsers.value.delete(typingId)
+        }, 2000)
+      } else if (action === 'server-shutdown') {
+        // 服务端主动关闭，停止重连并更新状态
+        serverConnected.value = false
+        onlineUsers.value = []
+        window.serverApi?.markShutdown()
+        // 显示系统消息
+        messages.value.push({
+          id: `sys_${Date.now()}`,
+          senderId: 'server',
+          senderName: '系统',
+          senderAvatar: '',
+          isMe: false,
+          content: (payload.message as string) || '服务器已关闭，请重新连接',
+          time: formatTime()
+        })
       }
       break
     }
@@ -547,7 +882,7 @@ function handleServerMessage(msg: Record<string, unknown>): void {
       const content = payload.content as string
 
       // 跳过自己发的（已经在本地添加了）
-      if (fromId === profile.userId) return
+      if (isSelfUserId(fromId)) return
 
       if (!welcomeInserted.value) {
         ensureWelcome()
@@ -563,7 +898,6 @@ function handleServerMessage(msg: Record<string, unknown>): void {
         content: content,
         time: formatTime()
       })
-      scrollToBottom()
       break
     }
 
@@ -577,24 +911,42 @@ function handleServerMessage(msg: Record<string, unknown>): void {
         if (fromAvatar) u.avatar = fromAvatar
       }
       const fileName = payload.fileName as string
+      const imageUrl = payload.imageUrl as string | undefined
 
-      if (fromId === profile.userId) return
+      if (isSelfUserId(fromId)) return
 
       if (!welcomeInserted.value) {
         ensureWelcome()
         welcomeInserted.value = true
       }
 
-      messages.value.push({
-        id: `msg_${payload.timestamp || Date.now()}`,
-        senderId: fromId,
-        senderName: fromName,
-        senderAvatar: fromAvatar,
-        isMe: false,
-        content: `📎 发送了文件: ${fileName}`,
-        time: formatTime()
-      })
-      scrollToBottom()
+      // 如果是图片且有 URL，渲染图片消息
+      if (imageUrl) {
+        const fullImageUrl = imageUrl.startsWith('http')
+          ? imageUrl
+          : serverBaseUrl.value + imageUrl
+        messages.value.push({
+          id: `msg_${payload.timestamp || Date.now()}`,
+          senderId: fromId,
+          senderName: fromName,
+          senderAvatar: fromAvatar,
+          isMe: false,
+          content: '',
+          time: formatTime(),
+          image: fullImageUrl
+        })
+      } else {
+        // 普通文件消息
+        messages.value.push({
+          id: `msg_${payload.timestamp || Date.now()}`,
+          senderId: fromId,
+          senderName: fromName,
+          senderAvatar: fromAvatar,
+          isMe: false,
+          content: `📎 发送了文件: ${fileName}`,
+          time: formatTime()
+        })
+      }
       break
     }
 
@@ -623,9 +975,58 @@ function sendProfileUpdate(): void {
   })
 }
 
-onMounted(async () => {
-  document.addEventListener('click', onDocumentClick)
+/** 发送 auth 消息（连接成功后用最新 profile 注册） */
+function sendAuth(): void {
+  if (!window.serverApi || !serverConnected.value) return
+  const fallbackName = profile.userId ? profile.userId.slice(0, 8) : 'Anonymous'
+  const userName = profile.nickname || fallbackName
+  console.log('[VideoChat] 发 auth: userId=' + profile.userId.slice(0, 8) + ', userName=' + userName)
+  window.serverApi.sendMessage({
+    type: 'auth',
+    payload: {
+      userId: profile.userId,
+      userName,
+      avatar: profile.avatar || '',
+      signature: profile.signature || ''
+    }
+  })
+}
 
+// ==================== CSS 消息入场动画 + 未读计数 ====================
+
+// 监听消息列表变化，对新消息添加 CSS 入场动画
+// 如果用户查看历史消息（不在底部），则不自动滚动，改用悬浮按钮提示
+watch(
+  () => messages.value.length,
+  async (newLen, oldLen) => {
+    if (oldLen === undefined || newLen <= oldLen) return
+    await nextTick()
+
+    // 检查是否在底部
+    checkAtBottom()
+    const shouldScroll = isAtBottom.value
+
+    // 在底部 → 自动跟随滚动（接收消息时）；不在底部 → 累加计数提示
+    if (shouldScroll) {
+      scrollToBottom()
+    } else {
+      newMessageCount.value += (newLen - oldLen)
+    }
+
+    const rows = messageListEl.value?.querySelectorAll('.message-row')
+    if (!rows || rows.length === 0) return
+    const lastRow = rows[rows.length - 1] as HTMLElement
+    if (!lastRow) return
+    const isSent = lastRow.classList.contains('sent')
+    lastRow.style.setProperty('--msg-x-from', isSent ? '80px' : '-80px')
+    lastRow.classList.add('message-enter')
+    lastRow.addEventListener('animationend', () => {
+      lastRow.classList.remove('message-enter')
+    }, { once: true })
+  }
+)
+
+onMounted(async () => {
   // 监听服务端连接状态
   if (window.serverApi) {
     try {
@@ -641,9 +1042,15 @@ onMounted(async () => {
       if (info.host) serverHost.value = info.host as string
       if (info.port) serverPort.value = info.port as number
 
-      // 连接成功后立即发送 profile_update 同步资料
+      // 连接成功后立即发 auth 消息（用最新 profile 注册到服务端）
       if (!wasConnected && info.status === 'connected') {
-        sendProfileUpdate()
+        sendAuth()
+        // 同时主动拉一次房间成员列表（防止 Welcome 等被漏掉）
+        window.serverApi.sendMessage({ type: 'get_room_users', payload: {} })
+      }
+      // 断开时清除 typing 状态
+      if (info.status === 'disconnected') {
+        typingUsers.value.clear()
       }
     })
 
@@ -653,23 +1060,47 @@ onMounted(async () => {
     })
 
     // 告诉 main 进程：renderer 已就绪，可以 flush 之前缓存的消息
-    // 这必须放在订阅 onMessage 之后立刻调用，否则 welcome/room-users 等
-    // 在订阅前到达的消息会被丢弃
+    // 必须在注册 onMessage 之后立刻调用！
+    console.log('[VideoChat] onMessage 已注册，调用 serverApi.ready() flush 缓冲区')
     window.serverApi.ready()
 
-    // 如果已经连接了，立即同步资料
+    // 主动拉一次房间成员列表（关键修复）：
+    // TitleBar 阶段会先连接并发送 auth，但那时 VideoChatView 还没注册 onMessage
+    // 会导致 welcome/room-users 等消息走缓冲。现在 buffer 机制已修复，
+    // ready() 已经 flush 了欢迎消息，这里再拉一次确保万无一失。
     if (serverConnected.value) {
-      sendProfileUpdate()
+      console.log('[VideoChat] 服务已连接，主动拉取 get_room_users')
+      window.serverApi.sendMessage({ type: 'get_room_users', payload: {} })
     }
+
+    // 如果已经连接了，立即用最新 profile 重新 auth
+    if (serverConnected.value) {
+      sendAuth()
+    }
+  }
+
+  // 监听滚动位置，判断是否在底部
+  await nextTick()
+  if (messageListEl.value) {
+    messageListEl.value.addEventListener('scroll', onMessageListScroll, { passive: true })
   }
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', onDocumentClick)
   if (hideTimer) clearTimeout(hideTimer)
-  if (profileSaveTimer) clearTimeout(profileSaveTimer)
+  if (emojiHideTimer) clearTimeout(emojiHideTimer)
+  if (typingSendTimer) clearTimeout(typingSendTimer)
+  if (typingClearTimer) clearTimeout(typingClearTimer)
+  if (inputResizeRaf) cancelAnimationFrame(inputResizeRaf)
+  if (isResizingInput) {
+    document.removeEventListener('mousemove', onInputResizeMove)
+    document.removeEventListener('mouseup', onInputResizeEnd)
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }
   unsubServerStatus?.()
   unsubServerMessage?.()
+  messageListEl.value?.removeEventListener('scroll', onMessageListScroll)
 })
 </script>
 
@@ -693,7 +1124,31 @@ onUnmounted(() => {
 
       <Transition name="sidebar-slide">
         <ul v-show="showClientList" class="client-list">
+          <!-- 未连接时显示提示 -->
+          <li v-if="!serverConnected" class="client-empty">
+            <span>点击上方输入服务器地址并连接</span>
+          </li>
+          <template v-else>
           <TransitionGroup name="client-item">
+            <li
+              :key="selfOnlineUser.userId"
+              class="client-row self"
+            >
+              <div class="client-avatar-wrap">
+                <div
+                  class="client-avatar"
+                  :style="selfOnlineUser.avatar ? { backgroundImage: `url(${resolveAvatarUrl(selfOnlineUser.avatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
+                >
+                  <template v-if="!selfOnlineUser.avatar">{{ avatarLetter }}</template>
+                </div>
+                <span class="client-online-dot"></span>
+              </div>
+              <div class="client-info">
+                <span class="client-name">{{ selfOnlineUser.userName }} <span class="self-tag">(我)</span></span>
+                <span v-if="selfOnlineUser.signature" class="client-signature">{{ selfOnlineUser.signature.slice(0, 16) }}{{ selfOnlineUser.signature.length > 16 ? '...' : '' }}</span>
+                <span v-else class="client-signature muted">在线</span>
+              </div>
+            </li>
             <li
               v-for="user in onlineUsers"
               :key="user.userId"
@@ -717,8 +1172,9 @@ onUnmounted(() => {
             </li>
           </TransitionGroup>
           <li v-if="onlineUsers.length === 0" class="client-empty">
-            <span>暂无其他在线用户</span>
+            <span>等待其他人加入...</span>
           </li>
+          </template>
         </ul>
       </Transition>
     </aside>
@@ -775,37 +1231,66 @@ onUnmounted(() => {
             <div
               v-if="!msg.isMe"
               class="avatar tiny msg-avatar"
-              :style="msg.senderAvatar ? { backgroundImage: `url(${resolveAvatarUrl(msg.senderAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(msg.senderId) }"
+              :style="getMsgAvatar(msg) ? { backgroundImage: `url(${resolveAvatarUrl(getMsgAvatar(msg))})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(msg.senderId) }"
               @mouseenter="showHoverCard($event, msg)"
               @mouseleave="hideHoverCard"
             >
-              <template v-if="!msg.senderAvatar">{{ senderLetter(msg.senderName) }}</template>
+              <template v-if="!getMsgAvatar(msg)">{{ senderLetter(getMsgName(msg)) }}</template>
             </div>
             <div class="bubble" :class="msg.isMe ? 'bubble-sent' : 'bubble-received'">
-              <div v-if="!msg.isMe" class="bubble-name">{{ msg.senderName }}</div>
-              <img v-if="msg.image" :src="msg.image" class="bubble-image" alt="图片" />
+              <div v-if="!msg.isMe" class="bubble-name">{{ getMsgName(msg) }}</div>
+              <img v-if="msg.image" :src="msg.image" class="bubble-image" alt="图片" @click="openImagePreview(msg.image!)" />
               <template v-else>{{ msg.content }}</template>
             </div>
             <div
               v-if="msg.isMe"
               class="avatar tiny msg-avatar"
-              :style="userAvatar ? { backgroundImage: `url(${resolveAvatarUrl(userAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
+              :style="getMsgAvatar(msg) ? { backgroundImage: `url(${resolveAvatarUrl(getMsgAvatar(msg))})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: myAvatarColor }"
             >
-              <template v-if="!userAvatar">{{ avatarLetter }}</template>
+              <template v-if="!getMsgAvatar(msg)">{{ avatarLetter }}</template>
             </div>
           </div>
         </template>
+
+        <!-- 新消息悬浮按钮：滚动不底部时提示 --> 
+        <Transition name="new-msg-btn">
+          <button
+            v-if="newMessageCount > 0 && !isAtBottom"
+            class="new-msg-float-btn"
+            @click="scrollToBottomSmooth"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+            <span>{{ newMessageCount }} 条新消息</span>
+          </button>
+        </Transition>
+      </div>
+
+      <!-- 正在输入指示 -->
+      <Transition name="typing-fade">
+        <div v-if="typingText" class="typing-indicator">
+          <span class="typing-dots">
+            <span class="typing-dot"></span>
+            <span class="typing-dot"></span>
+            <span class="typing-dot"></span>
+          </span>
+          <span class="typing-label">{{ typingText }}</span>
+        </div>
+      </Transition>
+
+      <!-- 可拖拽分割线 -->
+      <div class="input-resize-handle" @mousedown="onInputResizeStart">
+        <div class="resize-grip"></div>
       </div>
 
       <!-- 底部输入区域 -->
-      <div class="chat-input-area">
+      <div class="chat-input-area" :style="{ height: inputAreaHeight + 'vh' }">
         <!-- 工具栏 -->
         <div class="chat-toolbar">
           <!-- 表情 -->
-          <div ref="emojiPanelRef" class="tool-item emoji-wrapper">
-            <NTooltip trigger="hover">
-              <template #trigger>
-                <button class="tool-btn" :class="{ active: showEmoji, disabled: !serverConnected }" :disabled="!serverConnected" @click="toggleEmoji">
+          <div ref="emojiPanelRef" class="tool-item emoji-wrapper" @mouseenter="openEmoji" @mouseleave="scheduleEmojiHide">
+            <button class="tool-btn" :class="{ active: showEmoji, disabled: !serverConnected }" :disabled="!serverConnected" @mouseenter="keepEmojiOpen">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="10"/>
                 <path d="M8 14s1.5 2 4 2 4-2 4-2"/>
@@ -813,10 +1298,8 @@ onUnmounted(() => {
                 <line x1="15" y1="9" x2="15.01" y2="9"/>
               </svg>
             </button>
-              </template>
-              表情
-            </NTooltip>
-            <div v-if="showEmoji" class="emoji-panel">
+            <Transition name="emoji-slide">
+              <div v-if="showEmoji" class="emoji-panel" @mouseenter="keepEmojiOpen" @mouseleave="scheduleEmojiHide">
               <div class="emoji-cats">
                 <NTooltip v-for="(cat, i) in emojiCategories" :key="cat.name" trigger="hover">
                   <template #trigger>
@@ -842,6 +1325,7 @@ onUnmounted(() => {
                 </div>
               </Transition>
             </div>
+            </Transition>
           </div>
 
           <!-- 图片 -->
@@ -888,15 +1372,17 @@ onUnmounted(() => {
         </div>
 
         <div class="input-row">
-          <input
+          <textarea
+            ref="inputEl"
             v-model="inputText"
-            type="text"
             class="chat-input"
             :class="{ disabled: !serverConnected }"
             :placeholder="serverConnected ? '输入消息...' : '未连接到服务器，无法发送消息'"
             :disabled="!serverConnected"
-            @keyup.enter="serverConnected && sendMessage()"
-          />
+            rows="1"
+            @input="onInputResize"
+            @keydown.enter.exact="onEnterSend"
+          ></textarea>
           <button
             class="send-btn"
             :class="{ disabled: !inputText.trim() || !serverConnected }"
@@ -916,7 +1402,7 @@ onUnmounted(() => {
       <Transition name="profile">
         <div v-if="showProfileModal" class="profile-overlay" @click.self="closeAndSave">
         <div class="profile-card">
-          <button class="profile-close-btn" @click="closeAndSave">
+          <button class="profile-close-btn" @click="closeProfileModal">
             <svg width="18" height="18" viewBox="0 0 24 24">
               <line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
               <line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -950,7 +1436,6 @@ onUnmounted(() => {
               class="profile-input"
               placeholder="设定你的昵称"
               maxlength="16"
-              @input="onProfileFieldChange"
             />
           </div>
 
@@ -962,7 +1447,6 @@ onUnmounted(() => {
               class="profile-input"
               placeholder="写一句介绍自己..."
               maxlength="40"
-              @input="onProfileFieldChange"
             />
           </div>
 
@@ -996,15 +1480,17 @@ onUnmounted(() => {
     <!-- ==================== 鼠标悬停迷你信息卡 ==================== -->
     <Teleport to="body">
       <div
-        v-show="hoverCard.visible"
         class="hover-mini-card"
+        :class="{ 'card-show': hoverCard.visible }"
         :style="{ left: hoverCard.x + 'px', top: hoverCard.y + 'px' }"
         @mouseenter="keepHoverCard"
         @mouseleave="hideHoverCard"
       >
         <div
           class="mini-avatar"
+          :class="{ clickable: !!hoverCard.senderAvatar }"
           :style="hoverCard.senderAvatar ? { backgroundImage: `url(${resolveAvatarUrl(hoverCard.senderAvatar)})`, backgroundSize: 'cover', backgroundPosition: 'center' } : { background: senderColor(hoverCard.senderId) }"
+          @click.stop="hoverCard.senderAvatar && openAvatarPreview()"
         >
           <template v-if="!hoverCard.senderAvatar">{{ senderLetter(hoverCard.senderName) }}</template>
         </div>
@@ -1013,6 +1499,41 @@ onUnmounted(() => {
           <div class="mini-id">{{ hoverCard.senderId.slice(0, 8) }}</div>
         </div>
       </div>
+    </Teleport>
+
+    <!-- ==================== 头像大图预览弹窗 ==================== -->
+    <Teleport to="body">
+      <Transition name="avatar-preview-fade">
+        <div v-if="avatarPreviewVisible" class="avatar-preview-overlay" @click.self="closeAvatarPreview">
+          <button class="avatar-preview-close" @click="closeAvatarPreview">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+          <div class="avatar-preview-body">
+            <img
+              :src="avatarPreviewData.avatar"
+              class="avatar-preview-image"
+              alt="头像预览"
+            />
+            <div class="avatar-preview-name">{{ avatarPreviewData.name }}</div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- ==================== 图片大屏预览 ==================== -->
+    <Teleport to="body">
+      <Transition name="img-preview-fade">
+        <div v-if="previewImage" class="img-preview-overlay" @click="closeImagePreview">
+          <img :src="previewImage" class="img-preview-content" alt="预览" />
+          <button class="img-preview-close" @click="closeImagePreview">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
@@ -1164,51 +1685,52 @@ onUnmounted(() => {
   background: var(--bg-card);
 }
 
-/* TransitionGroup 入场动画 */
-.client-item-enter-active {
-  transition: all 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-.client-item-leave-active {
-  transition: all 0.35s cubic-bezier(0.4, 0, 0.6, 1);
-  position: absolute;
-}
-
-.client-item-enter-from {
-  opacity: 0;
-  transform: translateX(-30px) scale(0.9);
-}
-
-.client-item-leave-to {
-  opacity: 0;
-  transform: translateX(-30px) scale(0.85);
-}
-
+/* TransitionGroup move 动画（列表位置变动平滑过渡） */
 .client-item-move {
   transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-/* 用户入场完成态 */
+/* 用户入场：从左侧弹入 */
 .client-row.entering {
-  animation: clientPopIn 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+  animation: clientSlideIn 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
 }
 
-@keyframes clientPopIn {
-  0% { opacity: 0; transform: translateX(-20px) scale(0.85); }
-  60% { transform: translateX(3px) scale(1.03); }
+@keyframes clientSlideIn {
+  0% { opacity: 0; transform: translateX(-40px) scale(0.85); }
+  60% { transform: translateX(3px) scale(1.02); }
   100% { opacity: 1; transform: translateX(0) scale(1); }
 }
 
-/* 用户离场 */
+/* 用户离场：丝滑向左侧抽出 */
 .client-row.leaving {
-  animation: clientFadeOut 0.35s cubic-bezier(0.4, 0, 0.6, 1) forwards;
+  animation: clientSlideOut 0.35s cubic-bezier(0.4, 0, 0.6, 1) forwards;
   pointer-events: none;
 }
 
-@keyframes clientFadeOut {
+@keyframes clientSlideOut {
   0% { opacity: 1; transform: translateX(0) scale(1); }
-  100% { opacity: 0; transform: translateX(20px) scale(0.8); }
+  100% { opacity: 0; transform: translateX(-40px) scale(0.85); }
 }
+
+.client-row.self {
+  background: rgba(102, 126, 234, 0.08);
+  border-left: 2px solid #667eea;
+}
+.client-row.self .client-name {
+  color: #667eea;
+  font-weight: 600;
+}
+.self-tag {
+  font-size: 10px;
+  background: #667eea;
+  color: #fff;
+  padding: 0 5px;
+  border-radius: 8px;
+  margin-left: 4px;
+  font-weight: 500;
+}
+
+
 
 /* 头像 */
 .client-avatar-wrap {
@@ -1422,10 +1944,12 @@ onUnmounted(() => {
 .message-list {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  position: relative; /* 为悬浮按钮提供定位上下文 */
 }
 
 .time-divider {
@@ -1474,16 +1998,93 @@ onUnmounted(() => {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  animation: msgIn 0.3s ease-out;
-}
-
-@keyframes msgIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: translateY(0); }
 }
 
 .message-row.sent { justify-content: flex-end; }
 .message-row.received { justify-content: flex-start; }
+
+.message-row.message-enter {
+  animation: msg-spring 0.55s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+}
+
+@keyframes msg-spring {
+  0% {
+    transform: translateX(var(--msg-x-from, -80px)) scale(0.85);
+    opacity: 0;
+  }
+  60% {
+    transform: translateX(calc(var(--msg-x-from, -80px) * -0.08)) scale(1.01);
+    opacity: 1;
+  }
+  80% {
+    transform: translateX(calc(var(--msg-x-from, -80px) * 0.03)) scale(0.995);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+  }
+}
+
+/* ==================== 新消息悬浮提示按钮 ==================== */
+.new-msg-float-btn {
+  position: absolute;
+  bottom: 16px;
+  right: 20px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 20px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 35%, transparent);
+  white-space: nowrap;
+  transition: box-shadow 0.2s, transform 0.2s;
+}
+
+.new-msg-float-btn:hover {
+  box-shadow: 0 6px 22px color-mix(in srgb, var(--accent) 50%, transparent);
+  transform: translateY(-1px);
+}
+
+.new-msg-float-btn:active {
+  transform: scale(0.96);
+}
+
+.new-msg-float-btn svg {
+  flex-shrink: 0;
+  animation: float-arrow-bounce 1.5s ease-in-out infinite;
+}
+
+@keyframes float-arrow-bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(3px); }
+}
+
+/* Transition 入场/离场动画 */
+.new-msg-btn-enter-active {
+  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.new-msg-btn-leave-active {
+  transition: all 0.2s ease-in;
+}
+
+.new-msg-btn-enter-from {
+  opacity: 0;
+  transform: translateY(12px) scale(0.85);
+}
+
+.new-msg-btn-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.9);
+}
 
 .bubble {
   max-width: 65%;
@@ -1517,11 +2118,95 @@ onUnmounted(() => {
 .bubble-received .bubble-name { color: var(--accent); }
 
 .bubble-image {
-  max-width: 220px;
-  max-height: 180px;
+  width: 100%;
+  height: auto;
+  min-width: 160px;
+  max-height: 320px;
+  object-fit: cover;
   border-radius: 8px;
   display: block;
   cursor: pointer;
+  transition: opacity 0.15s;
+}
+.bubble-image:hover {
+  opacity: 0.9;
+}
+
+/* ==================== 正在输入指示 ==================== */
+.typing-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 20px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  min-height: 22px;
+}
+
+.typing-dots {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: typing-bounce 1.2s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(1) { animation-delay: 0s; }
+.typing-dot:nth-child(2) { animation-delay: 0.15s; }
+.typing-dot:nth-child(3) { animation-delay: 0.3s; }
+
+@keyframes typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+
+.typing-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 300px;
+}
+
+.typing-fade-enter-active { transition: all 0.25s ease; }
+.typing-fade-leave-active { transition: all 0.3s ease; }
+.typing-fade-enter-from,
+.typing-fade-leave-to { opacity: 0; transform: translateY(-4px); }
+
+/* ==================== 可拖拽输入区域分割线 ==================== */
+.input-resize-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 6px;
+  cursor: ns-resize;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background 0.15s;
+  position: relative;
+  z-index: 5;
+}
+
+.input-resize-handle:hover {
+  background: rgba(102, 126, 234, 0.12);
+}
+
+.resize-grip {
+  width: 32px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-subtle);
+  transition: background 0.15s, width 0.15s;
+}
+
+.input-resize-handle:hover .resize-grip {
+  background: var(--accent);
+  width: 48px;
 }
 
 /* ==================== 输入区域 ==================== */
@@ -1533,21 +2218,28 @@ onUnmounted(() => {
 
 .input-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 10px;
 }
 
 .chat-input {
   flex: 1;
-  height: 38px;
-  padding: 0 14px;
+  min-height: 38px;
+  max-height: 20vh;
+  padding: 9px 14px;
   border: 1px solid var(--border-subtle);
-  border-radius: 19px;
+  border-radius: 3px;
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: 13px;
+  font-family: inherit;
+  line-height: 1.45;
   outline: none;
-  transition: all var(--transition-fast);
+  resize: none;
+  overflow-y: auto;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
 .chat-input:focus {
@@ -1562,7 +2254,15 @@ onUnmounted(() => {
   cursor: not-allowed;
 }
 
+.chat-input::-webkit-scrollbar { width: 3px; }
+.chat-input::-webkit-scrollbar-track { background: transparent; }
+.chat-input::-webkit-scrollbar-thumb {
+  background: var(--border-card);
+  border-radius: 2px;
+}
+
 .send-btn {
+  flex-shrink: 0;
   width: 38px;
   height: 38px;
   border: none;
@@ -1652,13 +2352,27 @@ onUnmounted(() => {
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
   z-index: 100;
   overflow: hidden;
-  animation: emojiUp 0.2s ease;
+  pointer-events: auto;
 }
 
-@keyframes emojiUp {
-  from { opacity: 0; transform: translateY(10px) scale(0.96); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+/* emoji 面板整体进出过渡 */
+.emoji-slide-enter-active {
+  transition: all 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
+.emoji-slide-leave-active {
+  transition: all 0.18s ease;
+}
+.emoji-slide-enter-from {
+  opacity: 0;
+  transform: translateY(10px) scale(0.95);
+}
+.emoji-slide-leave-to {
+  opacity: 0;
+  transform: translateY(6px) scale(0.96);
+}
+
+
+
 
 .emoji-cats {
   display: flex;
@@ -1986,13 +2700,27 @@ onUnmounted(() => {
   border-radius: 12px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
   border: 1px solid var(--border-subtle);
-  pointer-events: auto;
-  animation: miniIn 0.15s ease;
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    opacity 0.2s ease,
+    transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-@keyframes miniIn {
-  from { opacity: 0; transform: translateY(-90%); }
-  to   { opacity: 1; transform: translateY(-100%); }
+.hover-mini-card.card-show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-100%) scale(1);
+}
+
+/* card-show 入场时用 animation 做弹性，退出时靠 transition 渐变消失 */
+.hover-mini-card.card-show {
+  animation: miniPopIn 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes miniPopIn {
+  from { opacity: 0; transform: translateY(-90%) scale(0.92); }
+  to   { opacity: 1; transform: translateY(-100%) scale(1); }
 }
 
 .mini-avatar {
@@ -2022,10 +2750,95 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.mini-avatar.clickable {
+  cursor: pointer;
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s;
+}
+.mini-avatar.clickable:hover {
+  transform: scale(1.15);
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.35);
+}
+
 .mini-id {
   font-size: 10px;
   color: var(--text-muted);
   font-family: monospace;
+}
+
+/* ==================== 头像大图预览弹窗 ==================== */
+.avatar-preview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px);
+}
+
+.avatar-preview-close {
+  position: absolute;
+  top: 22px;
+  right: 22px;
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+  z-index: 1;
+}
+.avatar-preview-close:hover {
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+
+.avatar-preview-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  animation: avatarPreviewIn 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.avatar-preview-image {
+  width: 200px;
+  height: 200px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 4px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+  background: var(--bg-card, #2d2d3a);
+}
+
+.avatar-preview-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: #fff;
+  letter-spacing: 0.5px;
+}
+
+@keyframes avatarPreviewIn {
+  from { opacity: 0; transform: scale(0.7) translateY(20px); }
+  to   { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+/* 预览弹窗进出过渡 */
+.avatar-preview-fade-enter-active {
+  transition: opacity 0.25s ease;
+}
+.avatar-preview-fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+.avatar-preview-fade-enter-from,
+.avatar-preview-fade-leave-to {
+  opacity: 0;
 }
 
 /* ==================== 滚动条 ==================== */
@@ -2037,5 +2850,62 @@ onUnmounted(() => {
 }
 .message-list::-webkit-scrollbar-thumb:hover {
   background: var(--border-hover);
+}
+
+/* ==================== 图片大屏预览遮罩 ==================== */
+.img-preview-overlay {
+  position: fixed;
+  top: 36px;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 8000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(12px);
+  cursor: zoom-out;
+}
+
+.img-preview-content {
+  max-width: 90vw;
+  max-height: 90vh;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  cursor: default;
+}
+
+.img-preview-close {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  width: 44px;
+  height: 44px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s;
+}
+.img-preview-close:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+/* 预览进入/退出动画 */
+.img-preview-fade-enter-active {
+  transition: opacity 0.25s ease;
+}
+.img-preview-fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+.img-preview-fade-enter-from,
+.img-preview-fade-leave-to {
+  opacity: 0;
 }
 </style>
